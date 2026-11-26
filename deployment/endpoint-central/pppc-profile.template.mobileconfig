@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array/>
+  <key>PayloadDescription</key>
+  <string>Template only. Add an individually justified TCC service after security review. Do not grant Full Disk Access by default.</string>
+  <key>PayloadDisplayName</key>
+  <string>App Guardian least-privilege privacy controls</string>
+  <key>PayloadIdentifier</key>
+  <string>com.example.appguardian.pppc.template</string>
+  <key>PayloadOrganization</key>
+  <string>REPLACE_WITH_ORGANIZATION</string>
+  <key>PayloadType</key>
+  <string>Configuration</string>
+  <key>PayloadUUID</key>
+  <string>REPLACE_WITH_GENERATED_UUID</string>
+  <key>PayloadVersion</key>
+  <integer>1</integer>
+</dict>
+</plist>

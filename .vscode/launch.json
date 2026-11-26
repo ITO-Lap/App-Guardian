@@ -1,0 +1,44 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Auto Guardian}/macos",
+            "name": "Debug AppGuardianAgent (macos)",
+            "target": "AppGuardianAgent",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug AppGuardianAgent (macos)"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Auto Guardian}/macos",
+            "name": "Release AppGuardianAgent (macos)",
+            "target": "AppGuardianAgent",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release AppGuardianAgent (macos)"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Auto Guardian}/macos",
+            "name": "Debug AppGuardianHelper (macos)",
+            "target": "AppGuardianHelper",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug AppGuardianHelper (macos)"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Auto Guardian}/macos",
+            "name": "Release AppGuardianHelper (macos)",
+            "target": "AppGuardianHelper",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release AppGuardianHelper (macos)"
+        }
+    ]
+}

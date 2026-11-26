@@ -1,0 +1,399 @@
+openapi: 3.1.0
+info:
+  title: App Guardian API
+  version: 1.0.0
+  description: Tenant-scoped inventory, policy, update orchestration, and audit API.
+servers:
+  - url: https://{host}/api/v1
+    variables:
+      host:
+        default: app-guardian.example.invalid
+security:
+  - entraBearer: []
+tags:
+  - name: Portal
+  - name: Devices
+  - name: Applications
+  - name: Updates
+  - name: Policies
+  - name: Audit
+paths:
+  /health:
+    get:
+      security: []
+      tags: [Portal]
+      summary: Liveness probe
+      responses:
+        '200': { description: API process is alive }
+  /portal:
+    get:
+      tags: [Portal]
+      summary: Overview aggregates for the authenticated tenant
+      responses:
+        '200':
+          description: Live dashboard data
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PortalData' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /devices:
+    get:
+      tags: [Devices]
+      summary: List tenant Macs with their latest agent scan status
+      description: Admin, Helpdesk, and Auditor roles only. Results are tenant-scoped and include the number of app inventory records synced by each agent.
+      responses:
+        '200':
+          description: Tenant devices ordered by most recent agent contact
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Device' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /devices/{deviceId}:
+    get:
+      tags: [Devices]
+      summary: Get a Mac and its latest agent-synced app inventory
+      description: Admin, Helpdesk, and Auditor roles only. The device lookup and inventory rows are tenant-scoped.
+      parameters:
+        - { $ref: '#/components/parameters/deviceId' }
+      responses:
+        '200':
+          description: Device identity, agent scan status, and installed application inventory
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceInventoryDetail' }
+        '404': { description: Device not found in tenant }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /devices/{deviceId}/scans:
+    post:
+      tags: [Devices]
+      summary: Request an inventory scan
+      parameters:
+        - { $ref: '#/components/parameters/deviceId' }
+      responses:
+        '202': { description: Scan request queued }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /devices/inventory:
+    put:
+      tags: [Devices]
+      summary: Agent-submitted inventory snapshot
+      description: >-
+        Device-credential only (role `Device`), issued to the enrolled agent by the deployment's Entra
+        app registration — never an interactive user token. Upserts the device by tenant-scoped serial
+        number, upserts each discovered bundle ID as a `pending_review` application unless it already
+        exists, replaces the device's app_inventory rows to match this scan, and writes a `scan` audit
+        event. Apple platform-signed bundles must already be excluded by the agent before this call.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeviceInventorySync' }
+      responses:
+        '200':
+          description: Snapshot recorded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceInventorySyncResult' }
+        '400': { description: Payload failed shape/size validation }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /devices/{deviceId}/update-candidates:
+    get:
+      tags: [Updates]
+      summary: Server-evaluated update candidates for agent-side eligibility checks
+      description: >-
+        Returns only approved applications with an enabled trusted source and a fleet-known version
+        strictly newer than what's installed on this device. Signature, notarization, Team ID, and
+        digest validation of the currently installed bundle remain the agent's responsibility — this
+        endpoint supplies policy-side evidence only, never a download URL or executable command.
+        Accessible to the `Device` role for the device's own record, and to `Admin`, `Helpdesk`, or
+        `Auditor` for any device in the tenant.
+      parameters:
+        - { $ref: '#/components/parameters/deviceId' }
+      responses:
+        '200':
+          description: Update candidates for this device
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/UpdateCandidate' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: Device not found in tenant }
+  /applications:
+    get:
+      tags: [Applications]
+      summary: List tenant applications and fleet versions
+      description: Admin, Helpdesk, and Auditor roles only until Entra-user-to-device assignments are configured for End User scoping.
+      parameters:
+        - { in: query, name: classification, schema: { enum: [approved, pending_review, blocked], type: string } }
+        - { in: query, name: search, schema: { type: string, maxLength: 100 } }
+      responses:
+        '200':
+          description: Application inventory and policy-derived readiness
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/InventoryApp' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /applications/{applicationId}/decision:
+    put:
+      tags: [Applications]
+      summary: Approve or block a discovered bundle identifier
+      description: Admin only. Approving requires a trusted source, expected Team ID, and explicit update policy. This operation is always audited.
+      parameters:
+        - { in: path, name: applicationId, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AppDecision' }
+      responses:
+        '200': { description: Decision recorded }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { description: Approval is missing required source or policy data }
+  /updates:
+    get:
+      tags: [Updates]
+      summary: List available and in-progress updates
+      responses:
+        '200': { description: Updates for the tenant }
+  /updates/{updateId}/actions:
+    post:
+      tags: [Updates]
+      summary: Request update, schedule, defer, or view notes
+      parameters:
+        - { in: path, name: updateId, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { enum: [update_now, schedule_tonight, defer_24h, view_release_notes], type: string }
+                deviceId: { type: string, format: uuid }
+      responses:
+        '202': { description: User request accepted or scheduled; policy is evaluated by the service }
+        '409': { description: Update is not eligible under current policy }
+  /policies/{applicationId}:
+    put:
+      tags: [Policies]
+      summary: Create or replace an application update policy
+      description: Admin only. No executable commands or arbitrary URLs are accepted.
+      parameters:
+        - { in: path, name: applicationId, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdatePolicy' }
+      responses:
+        '200': { description: Policy saved and audited }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /audit-events:
+    get:
+      tags: [Audit]
+      summary: Query tenant audit events
+      parameters:
+        - { in: query, name: cursor, schema: { type: string } }
+        - { in: query, name: subjectId, schema: { type: string } }
+      responses:
+        '200': { description: Append-only audit history }
+components:
+  securitySchemes:
+    entraBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Entra ID access token. API validates signature, issuer, audience, tenant, expiry, and role claims.
+  parameters:
+    deviceId: { in: path, name: deviceId, required: true, schema: { type: string, format: uuid } }
+  responses:
+    Unauthorized: { description: Missing or invalid identity token }
+    Forbidden: { description: Authenticated identity lacks the required tenant role }
+  schemas:
+    PortalData:
+      type: object
+      required: [score, scanned, updates, risks, devices, compliantDevices, nonCompliantDevices, warningDevices, products, activity]
+      properties:
+        score: { type: integer, minimum: 0, maximum: 100 }
+        scanned: { type: integer, minimum: 0 }
+        updates: { type: integer, minimum: 0 }
+        risks: { type: integer, minimum: 0 }
+        devices: { type: integer, minimum: 0 }
+        compliantDevices: { type: integer, minimum: 0 }
+        nonCompliantDevices: { type: integer, minimum: 0 }
+        warningDevices: { type: integer, minimum: 0 }
+        products: { type: array, items: { $ref: '#/components/schemas/Product' } }
+        activity: { type: array, items: { $ref: '#/components/schemas/Activity' } }
+    Product:
+      type: object
+      required: [id, name, version, latest, risk, mark, tone, note]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        version: { type: string }
+        latest: { type: string }
+        risk: { enum: [Low, Medium, High], type: string }
+        mark: { type: string }
+        tone: { type: string }
+        note: { type: string }
+    Activity:
+      type: object
+      required: [id, title, detail, time]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        detail: { type: string }
+        time: { type: string }
+    InventoryApp:
+      type: object
+      required: [id, name, vendor, bundleId, version, latest, status, ownerStatus, risk, devices, ring, mark, tone, note]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        vendor: { type: string }
+        bundleId: { type: string }
+        version: { type: string }
+        latest: { type: string, description: Dash when no verified latest version exists }
+        status: { enum: [Current, 'Update ready', 'Review required', Blocked], type: string }
+        ownerStatus: { enum: [Approved, 'Pending review', Blocked], type: string }
+        risk: { enum: [Unknown], type: string, description: Unknown until a trusted vulnerability feed is configured }
+        devices: { type: integer, minimum: 0 }
+        ring: { type: string }
+        mark: { type: string }
+        tone: { type: string }
+        note: { type: string }
+    Device:
+      type: object
+      required: [id, serialNumber, hostname, scanState, applicationCount]
+      properties:
+        id: { type: string, format: uuid }
+        serialNumber: { type: string }
+        hostname: { type: string }
+        currentUserName: { type: [string, 'null'] }
+        osVersion: { type: [string, 'null'] }
+        agentVersion: { type: [string, 'null'] }
+        lastSeenAt: { type: [string, 'null'], format: date-time }
+        lastScanAt: { type: [string, 'null'], format: date-time }
+        scanState: { type: string, enum: [unknown, queued, running, succeeded, failed] }
+        applicationCount: { type: integer, minimum: 0 }
+    DeviceInventoryDetail:
+      allOf:
+        - { $ref: '#/components/schemas/Device' }
+        - type: object
+          required: [applications]
+          properties:
+            applications:
+              type: array
+              items:
+                allOf:
+                  - { $ref: '#/components/schemas/InventoryApp' }
+                  - type: object
+                    properties:
+                      installPath: { type: string }
+                      installSource: { type: string }
+                      signingTeamId: { type: [string, 'null'] }
+                      lastModifiedAt: { type: [string, 'null'], format: date-time }
+    AppDecision:
+      type: object
+      required: [classification]
+      properties:
+        classification: { enum: [approved, blocked], type: string }
+        sourceType: { enum: [vendor_api, vendor_signed_package, sparkle, microsoft_autoupdate, homebrew_cask], type: string }
+        sourceIdentifier: { type: string, maxLength: 512 }
+        expectedTeamIds: { type: array, items: { type: string, pattern: '^[A-Z0-9]{10}$' } }
+        policy: { $ref: '#/components/schemas/UpdatePolicy' }
+    InventoryApplication:
+      type: object
+      required: [bundleId, displayName, installedVersion, installPath, installSource]
+      properties:
+        bundleId: { type: string, maxLength: 255 }
+        displayName: { type: string, maxLength: 255 }
+        installedVersion: { type: string, maxLength: 64 }
+        bundleVersion: { type: string, maxLength: 64 }
+        installPath: { type: string, maxLength: 1024 }
+        installSource: { enum: [applications, libraryApplicationSupport, userApplications], type: string }
+        signingTeamId: { type: string, pattern: '^[A-Z0-9]{10}$' }
+        lastModifiedAt: { type: string, format: date-time }
+    DeviceInventorySync:
+      type: object
+      required: [serialNumber, hostname, scannedAt, applications]
+      properties:
+        serialNumber: { type: string, maxLength: 64, description: Tenant-scoped device identity key; Apple platform-signed bundles must be excluded before submission }
+        hostname: { type: string, maxLength: 255 }
+        currentUserName: { type: string, maxLength: 255 }
+        osVersion: { type: string, maxLength: 64 }
+        agentVersion: { type: string, maxLength: 64 }
+        scannedAt: { type: string, format: date-time }
+        applications:
+          type: array
+          maxItems: 2000
+          items: { $ref: '#/components/schemas/InventoryApplication' }
+    DeviceInventorySyncResult:
+      type: object
+      required: [deviceId, applications]
+      properties:
+        deviceId: { type: string, format: uuid }
+        applications:
+          type: array
+          items:
+            type: object
+            required: [applicationId, bundleId, classification]
+            properties:
+              applicationId: { type: string, format: uuid }
+              bundleId: { type: string }
+              classification: { enum: [approved, pending_review, blocked], type: string }
+    UpdateCandidate:
+      type: object
+      required: [applicationId, availableUpdateId, bundleId, installedVersion, targetVersion, source, sourcePolicyApproved, appPolicyApproved, silentInstallAllowed, allowGracefulQuit, minimumBatteryPercent, minimumFreeBytes, maintenanceWindowCount, expectedTeamIds, digestRequired]
+      properties:
+        applicationId: { type: string, format: uuid }
+        availableUpdateId: { type: string, format: uuid }
+        bundleId: { type: string }
+        installedVersion: { type: string }
+        targetVersion: { type: string }
+        source: { enum: [vendorAPI, signedVendorPackage, sparkle, microsoftAutoUpdate, policyEnabledHomebrewCask], type: string }
+        sourcePolicyApproved: { type: boolean }
+        appPolicyApproved: { type: boolean }
+        silentInstallAllowed: { type: boolean }
+        allowGracefulQuit: { type: boolean }
+        minimumBatteryPercent: { type: integer, minimum: 0, maximum: 100 }
+        minimumFreeBytes: { type: integer, minimum: 0 }
+        maintenanceWindowCount: { type: integer, minimum: 0, description: No window-matching engine exists yet; a non-zero count fails closed on the agent until one does }
+        expectedTeamIds: { type: array, items: { type: string, pattern: '^[A-Z0-9]{10}$' } }
+        digestRequired: { type: boolean }
+        artifactDigestSha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+    UpdatePolicy:
+      type: object
+      required: [ring, silentInstall, allowGracefulQuit, minimumBatteryPercent, minimumFreeBytes, maxDeferrals, retryLimit]
+      properties:
+        ring: { enum: [pilot, broad, critical_security], type: string }
+        silentInstall: { type: boolean }
+        allowGracefulQuit: { type: boolean }
+        minimumBatteryPercent: { type: integer, minimum: 0, maximum: 100 }
+        minimumFreeBytes: { type: integer, minimum: 0 }
+        maintenanceWindows: { type: array, items: { type: object } }
+        maxDeferrals: { type: integer, minimum: 0 }
+        deadlineAt: { type: string, format: date-time }
+        retryLimit: { type: integer, minimum: 0, maximum: 10 }

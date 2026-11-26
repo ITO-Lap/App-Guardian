@@ -1,0 +1,73 @@
+.agent-device-bar {
+  width: min(1540px, 100%);
+  min-height: 68px;
+  margin: 12px auto 0;
+  padding: 10px 31px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: #233344;
+  border-bottom: 1px solid #e3ebf0;
+  background: #ffffffb8;
+}
+
+.agent-device-icon {
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  display: grid;
+  place-items: center;
+  color: #287c58;
+  background: #e7f6ed;
+  border-radius: 10px;
+}
+
+.agent-device-copy {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 4px;
+}
+
+.agent-device-copy strong { font-size: 10px; color: #2a3b4b; }
+.agent-device-copy span, .agent-scan-time { overflow: hidden; color: #82909b; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+
+.agent-device-bar select {
+  max-width: 260px;
+  height: 34px;
+  padding: 0 9px;
+  color: #425363;
+  background: #fff;
+  border: 1px solid #dfe7ec;
+  border-radius: 7px;
+  font-size: 9px;
+}
+
+.agent-scan-time { max-width: 220px; }
+
+.live-connect-banner {
+  min-height: 40px;
+  padding: 6px 19px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: #53665b;
+  background: #edf8f1;
+  border-bottom: 1px solid #d5ecdd;
+  font-size: 9px;
+}
+
+.live-connect-banner > strong { color: #31734f; }
+.live-connect-banner > span { flex: 1; }
+.live-connect-banner > button { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; color: #26734d; background: #fff; border: 1px solid #cfe7d7; border-radius: 6px; font-size: 9px; font-weight: 600; }
+.live-connect-banner > button.sample-link { color: #737f89; background: transparent; border-color: transparent; }
+
+@media (max-width: 600px) {
+  .live-connect-banner { padding: 8px 9px; flex-wrap: wrap; font-size: 8px; }
+  .live-connect-banner > span { flex-basis: calc(100% - 25px); }
+  .live-connect-banner > button { font-size: 8px; }
+  .agent-device-bar { padding: 9px; flex-wrap: wrap; }
+  .agent-device-copy { flex-basis: calc(100% - 55px); }
+  .agent-device-bar select { max-width: none; flex: 1; }
+  .agent-scan-time { max-width: none; }
+}

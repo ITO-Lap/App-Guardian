@@ -1,0 +1,11 @@
+{
+  "name": "app-guardian",
+  "private": true,
+  "workspaces": ["apps/web", "apps/api"],
+  "scripts": {
+    "dev": "npm run dev --workspace @app-guardian/web",
+    "dev:api": "npm run dev --workspace @app-guardian/api",
+    "build": "npm run build --workspace @app-guardian/web && npm run build --workspace @app-guardian/api",
+    "test": "npm test --workspace @app-guardian/api"
+  }
+}

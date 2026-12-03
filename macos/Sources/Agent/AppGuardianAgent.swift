@@ -1,17 +1,26 @@
 import SwiftUI
 import GuardianInventory
 
+
 @main
 struct AppGuardianAgent: App {
+    @StateObject private var ddmController = GuardianReminderController()
+
+    init() {
+        ddmController.start()
+    }
+
     var body: some Scene {
         WindowGroup("App Guardian", id: "dashboard") {
             GuardianDashboardWindow()
+                .environmentObject(ddmController)
         }
         .defaultSize(width: 1220, height: 790)
         .defaultPosition(.center)
 
         MenuBarExtra("App Guardian", systemImage: "checkmark.shield.fill") {
             AgentMenuView()
+                .environmentObject(ddmController)
         }
         .menuBarExtraStyle(.window)
     }
@@ -19,6 +28,7 @@ struct AppGuardianAgent: App {
 
 struct AgentMenuView: View {
     @Environment(\.openWindow) private var openWindow
+    @EnvironmentObject private var ddmController: GuardianReminderController
     @State private var inventory: InventorySnapshot?
     @State private var isScanning = false
     @State private var includeUserApplications = false
@@ -38,6 +48,26 @@ struct AgentMenuView: View {
                 Spacer()
                 Circle().fill(isScanning ? .orange : .green).frame(width: 8, height: 8)
             }
+            VStack(alignment: .leading, spacing: 5) {
+                Text("DDM UPDATE STATUS").font(.system(size: 8, weight: .bold)).tracking(0.6).foregroundStyle(.secondary)
+                if let reminder = ddmController.reminder {
+                    Text("\(reminder.requiredVersion) · \(reminder.remainingTime())")
+                        .font(.system(size: 10, weight: .semibold))
+                    Button("Review App Guardian reminder") {
+                        ddmController.resetDeferral()
+                        openWindow(id: "dashboard")
+                    }
+                    .font(.system(size: 9)).buttonStyle(.plain).foregroundStyle(GuardianPalette.pineHighlight)
+                    .guardianPointingCursor()
+                } else {
+                    Text("No applicable enforced macOS update")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.white.opacity(0.8), in: RoundedRectangle(cornerRadius: 9))
+
             Button {
                 openWindow(id: "dashboard")
             } label: {
@@ -46,6 +76,7 @@ struct AgentMenuView: View {
             }
             .buttonStyle(.bordered)
             .keyboardShortcut("o", modifiers: .command)
+            .guardianPointingCursor()
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
@@ -83,6 +114,7 @@ struct AgentMenuView: View {
             Toggle("Include user Applications folders", isOn: $includeUserApplications)
                 .font(.system(size: 10))
                 .help("When enabled, scans /Users/*/Applications for installed app bundles. This can include applications installed in other users' home folders.")
+                .guardianPointingCursor()
 
             Button {
                 isScanning = true
@@ -99,6 +131,7 @@ struct AgentMenuView: View {
             .tint(GuardianPalette.pineHighlight)
             .disabled(isScanning)
             .keyboardShortcut("r", modifiers: .command)
+            .guardianPointingCursor()
 
             HStack(alignment: .top, spacing: 7) {
                 Image(systemName: "lock.shield.fill").foregroundStyle(GuardianPalette.pineHighlight)
@@ -110,9 +143,11 @@ struct AgentMenuView: View {
             Button("Quit App Guardian") { NSApp.terminate(nil) }
                 .font(.system(size: 9)).buttonStyle(.plain).foregroundStyle(.secondary)
                 .keyboardShortcut("q", modifiers: .command)
+                .guardianPointingCursor()
         }
         .padding(15)
         .frame(width: 310)
         .background(GuardianPalette.canvas)
+        .guardianPointingCursor()
     }
 }

@@ -45,6 +45,7 @@ struct GuardianDashboardWindow: View {
     @State private var isShowingUninstallConfirmation = false
     @State private var uninstallError: String?
     @StateObject private var syncController = UpdateSyncController()
+    @EnvironmentObject private var ddmController: GuardianReminderController
 
     private var filteredApplications: [DiscoveredApplication] {
         let search = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -87,6 +88,20 @@ struct GuardianDashboardWindow: View {
         .background(GuardianPalette.canvas)
         .task { syncController.refreshEnrollmentStatus() }
         .task { if inventory == nil && scanState == .notStarted { startScan() } }
+        .sheet(item: Binding(
+            get: {
+                ddmController.canShowReminder() ? ddmController.reminder : nil
+            },
+            set: { _ in }
+        )) { reminder in
+            GuardianUpdateReminderView(controller: ddmController, reminder: reminder)
+        }
+        .sheet(item: Binding(
+            get: { ddmController.previewReminder },
+            set: { _ in ddmController.dismissPreview() }
+        )) { reminder in
+            GuardianUpdateReminderView(controller: ddmController, reminder: reminder)
+        }
         .sheet(item: $selectedApplication) { app in ApplicationDetailSheet(application: app) }
         .confirmationDialog(
             "Move \(applicationPendingUninstall?.name ?? "application") to Trash?",
@@ -150,7 +165,10 @@ struct GuardianDashboardWindow: View {
                     .padding(.horizontal, 9)
                 }
                 .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
                 .accessibilityAddTraits(selectedPage == page ? .isSelected : [])
+                .guardianPointingCursor()
             }
 
             Spacer(minLength: 20)
@@ -166,18 +184,28 @@ struct GuardianDashboardWindow: View {
             .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
             .padding(.horizontal, 11).padding(.bottom, 15)
 
-            HStack(spacing: 9) {
-                Circle().fill(Color(red: 0.73, green: 0.63, blue: 0.51)).frame(width: 28, height: 28)
-                    .overlay(Text(initials(for: NSUserName())).font(.system(size: 9, weight: .bold)).foregroundStyle(.white))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(NSUserName()).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white.opacity(0.92))
-                    Text("Local session").font(.system(size: 8)).foregroundStyle(.white.opacity(0.52))
+            Button {
+                selectedPage = .settings
+            } label: {
+                HStack(spacing: 9) {
+                    Circle().fill(Color(red: 0.73, green: 0.63, blue: 0.51)).frame(width: 28, height: 28)
+                        .overlay(Text(initials(for: NSUserName())).font(.system(size: 9, weight: .bold)).foregroundStyle(.white))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(NSFullUserName()).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white.opacity(0.92))
+                        Text("Local session · Settings").font(.system(size: 8)).foregroundStyle(.white.opacity(0.52))
+                    }
+                    Spacer()
+                    Image(systemName: "gearshape").foregroundStyle(.white.opacity(0.55))
                 }
-                Spacer()
-                Image(systemName: "ellipsis").foregroundStyle(.white.opacity(0.55))
+                .padding(.horizontal, 15).padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .overlay(alignment: .top) { Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1) }
             }
-            .padding(.horizontal, 15).padding(.vertical, 12)
-            .overlay(alignment: .top) { Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1) }
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+            .guardianPointingCursor()
         }
         .frame(width: 222)
         .background(GuardianPalette.pine)
@@ -207,6 +235,7 @@ struct GuardianDashboardWindow: View {
             }
             .buttonStyle(.borderedProminent).tint(GuardianPalette.pineHighlight)
             .disabled(scanState == .scanning).keyboardShortcut("r", modifiers: .command)
+            .guardianPointingCursor()
             Image(systemName: "bell").font(.system(size: 13)).foregroundStyle(.secondary)
                 .frame(width: 31, height: 31).background(Color(nsColor: .controlBackgroundColor), in: Circle())
                 .help("Notifications are not connected")
@@ -293,6 +322,7 @@ struct GuardianDashboardWindow: View {
                 }
                 Spacer()
                 Button("View all") { selectedPage = .myApps }.buttonStyle(.plain).font(.system(size: 9, weight: .semibold)).foregroundStyle(.blue)
+                    .guardianPointingCursor()
             }
             .padding(.horizontal, 14).padding(.vertical, 12)
 
@@ -319,6 +349,7 @@ struct GuardianDashboardWindow: View {
                     Button("Show all \(filteredApplications.count) discovered apps") { selectedPage = .myApps }
                         .font(.system(size: 9, weight: .semibold)).buttonStyle(.plain).foregroundStyle(.blue)
                         .frame(maxWidth: .infinity, minHeight: 34)
+                        .guardianPointingCursor()
                 }
             }
         }
@@ -588,6 +619,7 @@ struct GuardianDashboardWindow: View {
                     .font(.system(size: 11))
                     .help("Scans /Users/*/Applications, which can include apps in other users' home directories.")
                     .onChange(of: includeUserApplications) { _ in startScan() }
+                    .guardianPointingCursor()
                 Text("System app scanning reads /Applications and /Library/Application Support. User folders are excluded unless enabled above.")
                     .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -596,6 +628,24 @@ struct GuardianDashboardWindow: View {
             .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 9))
             .overlay(RoundedRectangle(cornerRadius: 9).stroke(GuardianPalette.ink.opacity(0.075), lineWidth: 1))
             devicePanel.frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("App Guardian DDM reminders").font(.system(size: 13, weight: .bold, design: .rounded))
+                        Text(ddmStatusDetail).font(.system(size: 9)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Preview reminder") { ddmController.preview() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(GuardianPalette.pineHighlight)
+                        .guardianPointingCursor()
+                }
+                connectionRow("Managed macOS update", status: ddmStatusLabel, tint: ddmStatusTint, detail: ddmStatusDetail)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(GuardianPalette.ink.opacity(0.075), lineWidth: 1))
             VStack(alignment: .leading, spacing: 10) {
                 Text("Update and portal connections").font(.system(size: 13, weight: .bold, design: .rounded))
                 connectionRow("Web portal sync", status: portalStatusLabel, tint: portalStatusTint, detail: portalStatusDetail)
@@ -674,6 +724,7 @@ struct GuardianDashboardWindow: View {
                     .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
+            .guardianPointingCursor()
             .frame(width: 61, alignment: .leading)
             .help("Application actions")
             .accessibilityLabel("Actions for \(app.name)")
@@ -775,6 +826,39 @@ struct GuardianDashboardWindow: View {
         case .syncing: "Sending the latest scan snapshot to the App Guardian API."
         case .failed(let message): message
         case .synced(let deviceId, let count): "Device \(deviceId) · \(count) applications last synced."
+        }
+    }
+
+    private var ddmStatusLabel: String {
+        switch ddmController.status {
+        case .idle: ddmController.reminder == nil ? "No update required" : "Update detected"
+        case .checking: "Checking"
+        case .failure: "Read failure"
+        case .missing: "State missing"
+        }
+    }
+
+    private var ddmStatusTint: Color {
+        switch ddmController.status {
+        case .idle: ddmController.reminder == nil ? .green : .orange
+        case .checking: .blue
+        case .failure, .missing: .red
+        }
+    }
+
+    private var ddmStatusDetail: String {
+        switch ddmController.status {
+        case .idle:
+            if let reminder = ddmController.reminder {
+                return "\(reminder.requiredVersion) · deadline \(reminder.deadline.formatted(date: .abbreviated, time: .shortened))"
+            }
+            return "No applicable enforced macOS update was detected."
+        case .checking:
+            return "App Guardian is checking the local macOS DDM state."
+        case .failure(let message):
+            return message
+        case .missing(let message):
+            return message
         }
     }
 
@@ -944,6 +1028,7 @@ private struct ApplicationDetailSheet: View {
                 }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                .guardianPointingCursor()
             }
             Divider()
             detail("Version", application.shortVersion)

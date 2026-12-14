@@ -49,3 +49,11 @@ Use the deployment sequence and templates in `deployment/endpoint-central/README
 The web UI never executes commands. The API authenticates Entra JWTs and enforces roles and tenant scoping. The root helper will expose only typed operations over XPC and must independently verify approved artifact metadata. No arbitrary shell, AI-generated download URL, or general “full disk access” permission is part of this design. PPPC is an MDM-delivered, least-privilege exception only when a specific TCC-protected scan capability requires it. Every state-changing operation must be written to `audit_events`.
 
 **Production readiness gates:** configure tenant/app registrations, private database/networking, TLS, migrations and backups, rate/abuse monitoring, secure secret rotation, signed/notarized binaries, Endpoint Central test policies, accessibility review, and macOS integration tests before rollout. The screens outside Overview and My Apps, Entra user-to-device assignment, end-user-scoped self-service inventory, update execution, admin approval UI, WebSocket updates, and AI provider integration are not yet implemented.
+
+
+
+
+<img width="1278" height="843" alt="Screenshot 2026-12-14 at 6 43 17 PM" src="https://github.com/user-attachments/assets/e978378a-93fc-44ba-bfdd-a02b3b0c20d8" />
+
+
+<img width="434" height="500" alt="Screenshot 2026-12-14 at 6 01 17 PM" src="https://github.com/user-attachments/assets/6b15f94c-60ca-4008-935c-57dc63afd03e" />

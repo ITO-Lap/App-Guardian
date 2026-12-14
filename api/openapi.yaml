@@ -165,7 +165,11 @@ paths:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/AppDecision' }
+            schema:
+              type: object
+              required: [classification]
+              properties:
+                classification: { type: string, enum: [approved, pending_review, blocked] }
       responses:
         '200': { description: Decision recorded }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -176,6 +180,71 @@ paths:
       summary: List available and in-progress updates
       responses:
         '200': { description: Updates for the tenant }
+  /devices/{deviceId}/endpoint-central/patches:
+    get:
+      tags: [Endpoint Central]
+      summary: List missing Mac patches for a device from Endpoint Central
+      parameters:
+        - { in: path, name: deviceId, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Missing patches }
+        '404': { description: Device unknown, or not enrolled in Endpoint Central }
+        '503': { description: Endpoint Central integration not configured }
+  /devices/{deviceId}/endpoint-central/deploy:
+    post:
+      tags: [Endpoint Central]
+      summary: Ask Endpoint Central to deploy patches to a device (its agent installs them)
+      parameters:
+        - { in: path, name: deviceId, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [patchIds]
+              properties:
+                patchIds: { type: array, minItems: 1, maxItems: 50, items: { type: string } }
+      responses:
+        '202': { description: Deployment requested and audited }
+        '400': { description: Invalid patch ids }
+        '502': { description: Endpoint Central rejected or failed the request }
+        '503': { description: Endpoint Central integration not configured }
+  /devices/{deviceId}/endpoint-central/updates:
+    get:
+      tags: [Endpoint Central]
+      summary: Updates Endpoint Central can install on this Mac through the agent
+      description: Missing patches mapped to approved apps on the device, each with a short-lived signed download link. Empty when the integration is not configured.
+      parameters:
+        - { in: path, name: deviceId, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Items with bundleId, version, patchId and downloadURL }
+  /endpoint-central/packages/{patchId}/package.{ext}:
+    get:
+      tags: [Endpoint Central]
+      summary: Stream a patch installer (authorised by the signed link only)
+      parameters:
+        - { in: path, name: patchId, required: true, schema: { type: string } }
+        - { in: path, name: ext, required: true, schema: { enum: [pkg, zip, dmg], type: string } }
+        - { in: query, name: device, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: exp, required: true, schema: { type: integer } }
+        - { in: query, name: sig, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Installer bytes }
+        '403': { description: Link invalid or expired }
+  /applications/{applicationId}/endpoint-central-mapping:
+    put:
+      tags: [Endpoint Central]
+      summary: Map an Endpoint Central product name to an approved application (Admin)
+      parameters:
+        - { in: path, name: applicationId, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [matchName], properties: { matchName: { type: string, minLength: 2, maxLength: 200 } } }
+      responses:
+        '204': { description: Mapped }
   /updates/{updateId}/actions:
     post:
       tags: [Updates]
@@ -206,7 +275,13 @@ paths:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/UpdatePolicy' }
+            schema:
+              type: object
+              required: [ring, silentInstall, deadlineAt]
+              properties:
+                ring: { type: string, enum: [pilot, broad, critical_security] }
+                silentInstall: { type: boolean }
+                deadlineAt: { type: string, format: date-time, nullable: true }
       responses:
         '200': { description: Policy saved and audited }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -217,8 +292,74 @@ paths:
       parameters:
         - { in: query, name: cursor, schema: { type: string } }
         - { in: query, name: subjectId, schema: { type: string } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
       responses:
         '200': { description: Append-only audit history }
+  /devices/{deviceId}/policy:
+    get:
+      tags: [Updates]
+      summary: Approval, ring and silent-install decision for each app on this device
+      description: Device role (own record) or Admin/Helpdesk/Auditor. Apps classified `blocked` or `pending_review` must not be auto-installed by the agent.
+      parameters:
+        - { $ref: '#/components/parameters/deviceId' }
+      responses:
+        '200':
+          description: Per-app policy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [bundleId, classification, ring, silentInstall]
+                      properties:
+                        bundleId: { type: string }
+                        classification: { type: string, enum: [approved, pending_review, blocked] }
+                        ring: { type: string, enum: [pilot, broad, critical_security] }
+                        silentInstall: { type: boolean }
+                        deadlineAt: { type: string, format: date-time, nullable: true }
+        '404': { description: Device not found in tenant }
+  /devices/{deviceId}/events:
+    post:
+      tags: [Updates]
+      summary: Agent reports detections, installs, failures and rollbacks (append-only audit)
+      description: Device role only. Up to 50 events per call. Event names are `detected`, `auto-install`, `manual-install`, `failed`, `rollback`, `skipped`.
+      parameters:
+        - { $ref: '#/components/parameters/deviceId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [events]
+              properties:
+                events:
+                  type: array
+                  maxItems: 50
+                  items:
+                    type: object
+                    required: [event, bundleId, appName, detail, occurredAt]
+                    properties:
+                      event: { type: string }
+                      bundleId: { type: string }
+                      appName: { type: string }
+                      detail: { type: string, maxLength: 1000 }
+                      occurredAt: { type: string, format: date-time }
+      responses:
+        '201': { description: Events recorded }
+        '400': { description: Payload failed validation }
+        '404': { description: Device not found in tenant }
+  /compliance/unapproved:
+    get:
+      tags: [Audit]
+      summary: Devices running applications that are not approved (Admin, Helpdesk, Auditor)
+      responses:
+        '200': { description: Device/application pairs classified pending_review or blocked }
 components:
   securitySchemes:
     entraBearer:

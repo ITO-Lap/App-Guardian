@@ -15,19 +15,24 @@ let package = Package(
             path: "Sources/Inventory",
             linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("Security")]
         ),
+        .target(
+            name: "GuardianInstaller",
+            dependencies: ["GuardianShared", "GuardianInventory"],
+            path: "Sources/Installer"
+        ),
         .executableTarget(
             name: "AppGuardianAgent",
-            dependencies: ["GuardianShared", "GuardianInventory"],
+            dependencies: ["GuardianShared", "GuardianInventory", "GuardianInstaller"],
             path: "Sources/Agent"
         ),
         .executableTarget(
             name: "AppGuardianHelper",
-            dependencies: ["GuardianShared"],
+            dependencies: ["GuardianShared", "GuardianInstaller"],
             path: "Sources/Helper"
         ),
         .testTarget(
             name: "GuardianInventoryTests",
-            dependencies: ["GuardianInventory"],
+            dependencies: ["GuardianInventory", "GuardianShared", "GuardianInstaller"],
             path: "Tests/InventoryTests"
         ),
     ]

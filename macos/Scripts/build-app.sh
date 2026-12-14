@@ -24,13 +24,19 @@ if [[ ! -x "$EXECUTABLE" ]]; then
   exit 70
 fi
 
-mkdir -p "$APP_BUNDLE/Contents/MacOS"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+cp "$SCRIPT_DIR/Resources/AppGuardian.icns" "$APP_BUNDLE/Contents/Resources/AppGuardian.icns"
 cp "$EXECUTABLE" "$APP_BUNDLE/Contents/MacOS/AppGuardianAgent"
 cp "$INFO_TEMPLATE" "$APP_BUNDLE/Contents/Info.plist"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
-# Ad-hoc signing makes this bundle verifiable for local testing only.
-/usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
+# Set SIGN_IDENTITY="Developer ID Application: Zinnia ... (TEAMID)" for a distributable build;
+# without it the bundle is ad-hoc signed, which is good for local testing only.
+if [[ -n "${SIGN_IDENTITY:-}" ]]; then
+  /usr/bin/codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+else
+  /usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"
 
 printf 'Built local App Guardian app bundle:\n%s\n' "$APP_BUNDLE"

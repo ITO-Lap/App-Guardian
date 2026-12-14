@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Custom Settings / Application & Custom Settings payload.
+     Preference domain: com.example.appguardian.agent  (matches CFBundleIdentifier).
+     Any key set here is locked in the app UI ("Managed by your organization"). -->
+<plist version="1.0">
+<dict>
+  <key>AutoUpdateEnabled</key><true/>
+  <key>AutoUpdateGraceHours</key><real>48</real>
+  <key>CheckIntervalHours</key><real>4</real>
+  <key>ExcludedBundleIDs</key>
+  <array><string>com.example.apps.keep-pinned</string></array>
+	<key>RolloutPercent</key>
+	<integer>100</integer>
+	<key>MaintenanceWindowEnabled</key>
+	<false/>
+	<key>MaintenanceStartHour</key>
+	<integer>18</integer>
+	<key>MaintenanceEndHour</key>
+	<integer>8</integer>
+	<key>SkipInstallsDuringCalls</key>
+	<true/>
+	<!-- Intune / Endpoint Central patches apps: turn the agent's automatic installs off. -->
+	<key>DeferToMDMPatching</key>
+	<false/>
+	<!-- Optional: limit deferral to these apps; leave empty to defer for every app. -->
+	<key>MDMPatchedBundleIDs</key>
+	<array/>
+</dict>
+</plist>

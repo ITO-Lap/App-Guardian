@@ -176,3 +176,65 @@ export function isUpgradeCandidate(installedVersion: string, latestVersion: stri
     return false
   }
 }
+// ---- Device-reported events (installs, failures, rollbacks) -------------------------------------
+
+export type AuditAction = 'recommendation' | 'install' | 'failure' | 'rollback' | 'deferral'
+export type AuditOutcome = 'started' | 'succeeded' | 'failed' | 'denied' | 'skipped'
+
+const deviceEventMap: Record<string, { action: AuditAction; outcome: AuditOutcome }> = {
+  detected: { action: 'recommendation', outcome: 'succeeded' },
+  'auto-install': { action: 'install', outcome: 'succeeded' },
+  'manual-install': { action: 'install', outcome: 'succeeded' },
+  failed: { action: 'failure', outcome: 'failed' },
+  rollback: { action: 'rollback', outcome: 'succeeded' },
+  skipped: { action: 'deferral', outcome: 'skipped' },
+}
+
+export interface DeviceEventInput {
+  event: string
+  bundleId: string
+  appName: string
+  detail: string
+  occurredAt: string
+}
+
+export function isValidDeviceEvent(value: unknown): value is DeviceEventInput {
+  if (typeof value !== 'object' || value === null) return false
+  const e = value as Record<string, unknown>
+  return typeof e.event === 'string' && Object.hasOwn(deviceEventMap, e.event)
+    && typeof e.bundleId === 'string' && bundleIdPattern.test(e.bundleId) && e.bundleId.length <= 255
+    && typeof e.appName === 'string' && e.appName.length > 0 && e.appName.length <= 255
+    && typeof e.detail === 'string' && e.detail.length <= 1000
+    && typeof e.occurredAt === 'string' && !Number.isNaN(Date.parse(e.occurredAt))
+}
+
+export function isValidDeviceEventBatch(payload: unknown): payload is { events: DeviceEventInput[] } {
+  if (typeof payload !== 'object' || payload === null) return false
+  const events = (payload as { events?: unknown }).events
+  return Array.isArray(events) && events.length > 0 && events.length <= 50 && events.every(isValidDeviceEvent)
+}
+
+export function auditForDeviceEvent(event: string): { action: AuditAction; outcome: AuditOutcome } {
+  const mapped = deviceEventMap[event]
+  if (!mapped) throw new Error('Unsupported device event')
+  return mapped
+}
+
+// ---- Administrator changes -----------------------------------------------------------------------
+
+export type Classification = 'approved' | 'pending_review' | 'blocked'
+export type UpdateRing = 'pilot' | 'broad' | 'critical_security'
+
+export function isClassification(value: unknown): value is Classification {
+  return value === 'approved' || value === 'pending_review' || value === 'blocked'
+}
+
+export interface PolicyChangeInput { ring: UpdateRing; silentInstall: boolean; deadlineAt: string | null }
+
+export function isValidPolicyChange(value: unknown): value is PolicyChangeInput {
+  if (typeof value !== 'object' || value === null) return false
+  const v = value as Record<string, unknown>
+  return (v.ring === 'pilot' || v.ring === 'broad' || v.ring === 'critical_security')
+    && typeof v.silentInstall === 'boolean'
+    && (v.deadlineAt === null || (typeof v.deadlineAt === 'string' && !Number.isNaN(Date.parse(v.deadlineAt))))
+}

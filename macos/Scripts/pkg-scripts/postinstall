@@ -1,0 +1,17 @@
+#!/bin/bash
+# Runs as root (MDM / Self Service). Installs the privileged helper daemon, then starts the
+# background agent for the logged-in user.
+DAEMON="/Library/LaunchDaemons/com.example.appguardian.helper.plist"
+AGENT="/Library/LaunchAgents/com.example.appguardian.agent.plist"
+
+/usr/sbin/chown root:wheel "$DAEMON" "$AGENT" /Library/PrivilegedHelperTools/com.example.appguardian.helper 2>/dev/null
+/bin/launchctl bootout system/com.example.appguardian.helper 2>/dev/null
+/bin/launchctl bootstrap system "$DAEMON" 2>/dev/null
+
+USER_NAME=$(/usr/bin/stat -f%Su /dev/console)
+if [ -n "$USER_NAME" ] && [ "$USER_NAME" != "root" ]; then
+  USER_ID=$(/usr/bin/id -u "$USER_NAME")
+  /bin/launchctl bootout "gui/$USER_ID/com.example.appguardian.agent" 2>/dev/null
+  /bin/launchctl bootstrap "gui/$USER_ID" "$AGENT" 2>/dev/null
+fi
+exit 0

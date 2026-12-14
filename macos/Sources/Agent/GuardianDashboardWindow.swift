@@ -44,16 +44,60 @@ struct GuardianDashboardWindow: View {
     @State private var applicationPendingUninstall: DiscoveredApplication?
     @State private var isShowingUninstallConfirmation = false
     @State private var uninstallError: String?
-    @StateObject private var syncController = UpdateSyncController()
+    @ObservedObject private var syncController = UpdateSyncController.shared
+    @ObservedObject private var consolePolicy = ConsolePolicyStore.shared
+    @ObservedObject private var latest = LatestVersionController.shared
+    @ObservedObject private var history = UpdateHistory.shared
+    @ObservedObject private var engine = AutoUpdateEngine.shared
+    @AppStorage(AutoUpdatePolicy.enabledKey) private var autoUpdateEnabled = true
+    @AppStorage(AutoUpdatePolicy.graceHoursKey) private var graceHours = 72.0
+    @AppStorage(AutoUpdatePolicy.windowEnabledKey) private var windowEnabled = false
+    @AppStorage(AutoUpdatePolicy.windowStartKey) private var windowStart = 18
+    @AppStorage(AutoUpdatePolicy.windowEndKey) private var windowEnd = 8
+    @AppStorage(AutoUpdatePolicy.skipCallsKey) private var skipCalls = true
+    @AppStorage(AutoUpdatePolicy.intervalHoursKey) private var intervalHours = 6.0
+    @State private var appFilter: AppFilter = .all
+    @State private var hoveredAppID: String?
+    @State private var updateNotice: String?
+    @State private var openCard: AutomationCard?
+    @State private var hoveredCard: AutomationCard?
     @EnvironmentObject private var ddmController: GuardianReminderController
 
     private var filteredApplications: [DiscoveredApplication] {
         let search = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !search.isEmpty else { return inventory?.applications ?? [] }
-        return (inventory?.applications ?? []).filter {
-            $0.name.localizedCaseInsensitiveContains(search)
+        let matches = (inventory?.applications ?? []).filter {
+            search.isEmpty
+                || $0.name.localizedCaseInsensitiveContains(search)
                 || $0.bundleID.localizedCaseInsensitiveContains(search)
                 || $0.installPath.localizedCaseInsensitiveContains(search)
+        }
+        let filtered = matches.filter { app in
+            if appFilter == .unapproved { return consolePolicy.isUnapproved(app.bundleID) }
+            return switch (appFilter, latest.status(for: app)) {
+            case (.all, _): true
+            case (.updates, .updateAvailable): true
+            case (.current, .upToDate): true
+            default: false
+            }
+        }
+        // Apps with updates float to the top so they are the first thing seen.
+        return filtered.enumerated().sorted { lhs, rhs in
+            let l = hasUpdate(lhs.element), r = hasUpdate(rhs.element)
+            return l != r ? l : lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    private func hasUpdate(_ app: DiscoveredApplication) -> Bool {
+        if case .updateAvailable = latest.status(for: app) { return true }
+        return false
+    }
+
+    private var availableUpdates: [DiscoveredApplication] {
+        let apps = inventory?.applications ?? []
+        // Keep apps that are mid-install (or just failed) visible so progress doesn't vanish.
+        return apps.filter { app in
+            if case .updateAvailable = latest.status(for: app) { return true }
+            return latest.installPhase(for: app).map { if case .done = $0 { false } else { true } } ?? false
         }
     }
 
@@ -70,12 +114,14 @@ struct GuardianDashboardWindow: View {
                             applicationsPage
                         } else if selectedPage == .updates {
                             updatesPage
+                        } else if selectedPage == .activity {
+                            activityPage
                         } else if selectedPage == .systemInfo {
                             systemInformationPage
                         } else if selectedPage == .settings {
                             settingsPage
                         } else {
-                            notConnectedPage
+                            automationPage
                         }
                     }
                     .padding(18)
@@ -88,6 +134,13 @@ struct GuardianDashboardWindow: View {
         .background(GuardianPalette.canvas)
         .task { syncController.refreshEnrollmentStatus() }
         .task { if inventory == nil && scanState == .notStarted { startScan() } }
+        .task {
+            // Re-check vendor channels every 6 hours while the window is open.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(6 * 3600))
+                if let apps = inventory?.applications { await latest.check(apps) }
+            }
+        }
         .sheet(item: Binding(
             get: {
                 ddmController.canShowReminder() ? ddmController.reminder : nil
@@ -102,7 +155,7 @@ struct GuardianDashboardWindow: View {
         )) { reminder in
             GuardianUpdateReminderView(controller: ddmController, reminder: reminder)
         }
-        .sheet(item: $selectedApplication) { app in ApplicationDetailSheet(application: app) }
+        .sheet(item: $selectedApplication) { app in ApplicationDetailSheet(application: app, latest: latest) }
         .confirmationDialog(
             "Move \(applicationPendingUninstall?.name ?? "application") to Trash?",
             isPresented: $isShowingUninstallConfirmation,
@@ -175,10 +228,13 @@ struct GuardianDashboardWindow: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 7) {
                     Image(systemName: "lock.shield.fill").foregroundStyle(Color.green.opacity(0.9))
-                    Text("READ-ONLY INVENTORY").font(.system(size: 8, weight: .bold)).tracking(0.7)
-                }.foregroundStyle(.white.opacity(0.8))
-                Text("No updates are installed by this build.").font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.53)).fixedSize(horizontal: false, vertical: true)
+                    Text(autoUpdateEnabled ? "AUTO-UPDATE ON" : "AUTO-UPDATE OFF").font(.system(size: 9, weight: .bold)).tracking(0.5)
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                }.foregroundStyle(.white.opacity(0.9))
+                Text(autoUpdateEnabled ? "Pending updates install automatically after \(Int(graceHours)) h." : "Updates install only when you click Update.").font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
@@ -267,8 +323,15 @@ struct GuardianDashboardWindow: View {
                     postureCard.frame(width: usableWidth * 0.40)
                     DashboardMetric(title: "Apps scanned", value: inventory.map { "\($0.applications.count)" } ?? "—", detail: "Local bundle inventory", symbol: "square.grid.2x2.fill", tint: .blue)
                         .frame(width: usableWidth * 0.20)
-                    DashboardMetric(title: "Updates ready", value: eligibleUpdateCountLabel, detail: updateMetricDetail, symbol: "arrow.down.to.line", tint: .green)
-                        .frame(width: usableWidth * 0.20)
+                    Button { selectedPage = .updates } label: {
+                        DashboardMetric(
+                            title: "Updates available",
+                            value: latest.isChecking && latest.lastChecked == nil ? "…" : inventory == nil ? "—" : "\(availableUpdates.count)",
+                            detail: latest.isChecking ? "Checking vendor channels…" : availableUpdates.isEmpty ? "Everything checked is current" : "Click to review and update",
+                            symbol: "arrow.down.to.line", tint: availableUpdates.isEmpty ? .green : .orange)
+                    }
+                    .buttonStyle(.plain).guardianPointingCursor().help("Open Updates")
+                    .frame(width: usableWidth * 0.20)
                     DashboardMetric(title: "Critical risks", value: "—", detail: "Risk feed not connected", symbol: "shield.lefthalf.filled", tint: .red)
                         .frame(width: usableWidth * 0.20)
                 }
@@ -317,7 +380,7 @@ struct GuardianDashboardWindow: View {
                 VStack(alignment: .leading, spacing: 3) {
                     eyebrow("APPLICATION INVENTORY")
                     Text(selectedPage == .myApps ? "All discovered apps" : "Discovered apps").font(.system(size: 14, weight: .bold, design: .rounded))
-                    Text("Apple platform-signed apps are excluded · latest vendor versions not connected")
+                    Text(latest.isChecking ? "Checking latest versions…" : "Latest versions from the App Store, vendor update feeds and the Homebrew cask catalog · apps in none of them show “Unknown”")
                         .font(.system(size: 8)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
@@ -326,14 +389,32 @@ struct GuardianDashboardWindow: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 12)
 
+            HStack(spacing: 6) {
+                ForEach(AppFilter.allCases.filter { $0 != .unapproved || consolePolicy.isGoverned }, id: \.self) { option in
+                    Button { appFilter = option } label: {
+                        Text(option.title + (option == .updates ? " (\(availableUpdates.count))" : option == .unapproved ? " (\(inventory?.applications.filter { consolePolicy.isUnapproved($0.bundleID) }.count ?? 0))" : ""))
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .foregroundStyle(appFilter == option ? Color.white : GuardianPalette.ink.opacity(0.75))
+                            .background(appFilter == option ? GuardianPalette.pineHighlight : Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain).guardianPointingCursor()
+                }
+                Spacer()
+                if let updateNotice {
+                    Text(updateNotice).font(.system(size: 8)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 14).padding(.bottom, 8)
+
             HStack(spacing: 8) {
                 Text("APP").font(.system(size: 7, weight: .bold)).tracking(0.5).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     tableHeader("INSTALLED", width: 76)
-                    tableHeader("TARGET", width: 72)
+                    tableHeader("LATEST", width: 72)
                     tableHeader("UPDATE", width: 69)
-                    tableHeader("ACTION", width: 61)
-                Spacer(minLength: 25)
+                    tableHeader("ACTION", width: 96)
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 13).frame(height: 29).background(Color.primary.opacity(0.035))
 
@@ -458,9 +539,10 @@ struct GuardianDashboardWindow: View {
             VStack(alignment: .leading, spacing: 5) {
                 eyebrow("UPDATE ASSISTANT")
                 Text("Updates").font(.system(size: 24, weight: .bold, design: .rounded))
-                Text("Eligibility is evaluated against server policy and this device's local signature, power, and disk state. No installer runs until a signed, notarization-verified privileged helper is deployed.")
+                Text("Newer versions are detected from vendor update feeds. Update downloads, verifies (signature, notarization, same developer) and installs in the background; only progress is shown. App Store apps must be updated in the App Store.")
                     .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            availableUpdatesPanel
             portalStatusBanner
             updateCandidatesPanel
         }
@@ -609,10 +691,84 @@ struct GuardianDashboardWindow: View {
         .overlay(alignment: .bottom) { Rectangle().fill(Color.primary.opacity(0.055)).frame(height: 1) }
     }
 
+    private var activityPage: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                eyebrow("AUDIT TRAIL")
+                Text("Activity").font(.system(size: 24, weight: .bold, design: .rounded))
+                Text("Every detected update and every install, automatic or manual, is recorded on this Mac.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                if history.entries.isEmpty {
+                    emptyMessage("No activity yet", detail: "Detected updates and installs will appear here.", symbol: "clock.arrow.circlepath", height: 160)
+                } else {
+                    ForEach(history.entries.prefix(200)) { entry in
+                        let (symbol, tint): (String, Color) = switch entry.event {
+                        case "failed": ("exclamationmark.triangle.fill", .red)
+                        case "detected": ("sparkle.magnifyingglass", .orange)
+                        case "auto-install": ("clock.badge.checkmark.fill", .green)
+                        case "skipped": ("arrow.uturn.right.circle.fill", .gray)
+                        case "rollback": ("arrow.uturn.backward.circle.fill", .blue)
+                        default: ("checkmark.circle.fill", .green)
+                        }
+                        activityLine(symbol: symbol, tint: tint,
+                                     title: "\(entry.appName) · \(entry.event.replacingOccurrences(of: "-", with: " "))",
+                                     detail: "\(entry.detail) · \(entry.date.formatted(date: .abbreviated, time: .shortened))")
+                            .padding(.horizontal, 13).padding(.vertical, 6)
+                    }
+                }
+            }
+            .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(GuardianPalette.ink.opacity(0.075), lineWidth: 1))
+        }
+    }
+
+    private var autoUpdatePanel: some View {
+        let managed = AutoUpdatePolicy.isForced(AutoUpdatePolicy.enabledKey) || AutoUpdatePolicy.isForced(AutoUpdatePolicy.graceHoursKey)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Automatic updates").font(.system(size: 13, weight: .bold, design: .rounded))
+                if managed {
+                    Label("Managed by your organization", systemImage: "building.2.fill")
+                        .font(.system(size: 8, weight: .bold)).foregroundStyle(.blue)
+                        .padding(.horizontal, 7).padding(.vertical, 3).background(Color.blue.opacity(0.1), in: Capsule())
+                }
+            }
+            Toggle("Install updates automatically if I haven't updated them myself", isOn: $autoUpdateEnabled)
+                .font(.system(size: 11)).disabled(AutoUpdatePolicy.isForced(AutoUpdatePolicy.enabledKey)).guardianPointingCursor()
+            Stepper(value: $graceHours, in: 0...720, step: 12) {
+                Text("Wait \(Int(graceHours)) hours after an update is detected before installing it")
+                    .font(.system(size: 11))
+            }
+            .disabled(!autoUpdateEnabled || AutoUpdatePolicy.isForced(AutoUpdatePolicy.graceHoursKey))
+            Toggle("Only install automatically between set hours", isOn: $windowEnabled)
+                .font(.system(size: 11)).disabled(!autoUpdateEnabled || AutoUpdatePolicy.isForced(AutoUpdatePolicy.windowEnabledKey))
+            if windowEnabled {
+                HStack(spacing: 14) {
+                    Stepper("From \(windowStart):00", value: $windowStart, in: 0...23).font(.system(size: 11))
+                    Stepper("Until \(windowEnd):00", value: $windowEnd, in: 0...23).font(.system(size: 11))
+                }
+            }
+            Toggle("Don't install while my microphone is in use (calls, recordings)", isOn: $skipCalls)
+                .font(.system(size: 11)).disabled(!autoUpdateEnabled || AutoUpdatePolicy.isForced(AutoUpdatePolicy.skipCallsKey))
+            Stepper(value: $intervalHours, in: 1...24, step: 1) {
+                Text("Check for new versions every \(Int(intervalHours)) hours").font(.system(size: 11))
+            }
+            .disabled(AutoUpdatePolicy.isForced(AutoUpdatePolicy.intervalHoursKey))
+            Text("Last background check: \(engine.lastRun?.formatted(date: .abbreviated, time: .shortened) ?? "not yet"). Running apps are closed only after you confirm. Your IT team can lock these values with a configuration profile.")
+                .font(.system(size: 9)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(GuardianPalette.ink.opacity(0.075), lineWidth: 1))
+    }
+
     private var settingsPage: some View {
         VStack(alignment: .leading, spacing: 15) {
             eyebrow("LOCAL CONFIGURATION")
             Text("Settings").font(.system(size: 24, weight: .bold, design: .rounded))
+            autoUpdatePanel
             VStack(alignment: .leading, spacing: 12) {
                 Text("Inventory scope").font(.system(size: 13, weight: .bold, design: .rounded))
                 Toggle("Include user Applications folders", isOn: $includeUserApplications)
@@ -659,18 +815,184 @@ struct GuardianDashboardWindow: View {
         }
     }
 
-    private var notConnectedPage: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            eyebrow("APP GUARDIAN")
-            Text(selectedPage.rawValue).font(.system(size: 24, weight: .bold, design: .rounded))
-            emptyMessage("No audit events available", detail: "Scan events remain local to this development window and are not uploaded.", symbol: "clock.arrow.circlepath", height: 260)
+    private var automationPage: some View {
+        let apps = inventory?.applications ?? []
+        let pending = apps.filter { latest.autoInstallDate(for: $0) != nil }
+            .sorted { (latest.autoInstallDate(for: $0) ?? .distantFuture) < (latest.autoInstallDate(for: $1) ?? .distantFuture) }
+        let excluded = AutoUpdatePolicy.excludedBundleIDs.sorted()
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 5) {
+                    eyebrow("HANDS-OFF UPDATES")
+                    Text("Automation").font(.system(size: 24, weight: .bold, design: .rounded))
+                    Text("App Guardian runs in the background at login, scans this Mac, finds newer app versions, and installs any update you haven't applied yourself once its grace period ends.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Button {
+                    Task { await engine.runCycle() }
+                } label: {
+                    Label(engine.isRunning ? "Running…" : "Run check now", systemImage: "play.fill").font(.system(size: 10, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent).tint(GuardianPalette.pineHighlight)
+                .disabled(engine.isRunning).guardianPointingCursor()
+            }
+
+            HStack(spacing: 12) {
+                automationStat(.autoUpdate, "Auto-update", autoUpdateEnabled ? "On" : "Off", autoUpdateEnabled ? "Installs after \(Int(graceHours)) h · click to change" : "Manual only · click to turn on", autoUpdateEnabled ? .green : .gray, "bolt.fill")
+                automationStat(.schedule, "Schedule", "Every \(Int(intervalHours)) h", engine.nextRun.map { "Next \($0.formatted(date: .omitted, time: .shortened)) · click to change" } ?? "Click to change", .blue, "calendar.badge.clock")
+                automationStat(.lastCheck, "Last check", engine.lastRun?.formatted(date: .omitted, time: .shortened) ?? "—", engine.isRunning ? "Checking now…" : "Click to check again", .purple, "clock.arrow.circlepath")
+                automationStat(.queued, "Queued", "\(pending.count)", pending.isEmpty ? "Nothing waiting" : "Click to update now", .orange, "hourglass")
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text("How it runs").font(.system(size: 13, weight: .bold, design: .rounded))
+                connectionRow("Background agent", status: "Starts at login", tint: .green,
+                              detail: "A LaunchAgent opens App Guardian in the menu bar at every login, so checks and installs continue with the dashboard closed.")
+                connectionRow("Privileged helper", status: engine.helperAvailable == nil ? "Checking" : engine.helperAvailable == true ? "Running" : "Not installed",
+                              tint: engine.helperAvailable == true ? .green : engine.helperAvailable == nil ? .blue : .orange,
+                              detail: engine.helperAvailable == true
+                                ? "The root helper can update admin-owned apps in /Applications."
+                                : "Without the root helper only apps this user can write to are updated. Install the App Guardian package as root (Self Service or MDM) to enable it.")
+                Button { engine.refreshHelperStatus() } label: { Label("Re-check helper", systemImage: "arrow.clockwise").font(.system(size: 9, weight: .semibold)) }
+                    .buttonStyle(.bordered).controlSize(.small).guardianPointingCursor()
+                connectionRow("Safety checks", status: "Always on", tint: .green,
+                              detail: "Every update must be HTTPS, newer, signed by the same developer as the installed app, notarized, and match the developer's update key. A running app is never closed; its update waits until you quit it.")
+            }
+            .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(GuardianPalette.ink.opacity(0.075), lineWidth: 1))
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("Auto-install queue").font(.system(size: 13, weight: .bold, design: .rounded))
+                    Spacer()
+                    Button("Settings") { selectedPage = .settings }.buttonStyle(.plain).font(.system(size: 9, weight: .semibold)).foregroundStyle(.blue).guardianPointingCursor()
+                }.padding(.horizontal, 14).padding(.vertical, 12)
+                if pending.isEmpty {
+                    emptyMessage(autoUpdateEnabled ? "No updates queued" : "Auto-update is off",
+                                 detail: autoUpdateEnabled ? "When a newer version is found it appears here with a countdown." : "Turn it on in Settings to install pending updates automatically.",
+                                 symbol: "checkmark.seal", height: 110)
+                } else {
+                    ForEach(pending) { app in
+                        HStack(spacing: 10) {
+                            NativeApplicationIcon(bundlePath: app.installPath, size: 26)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(app.name).font(.system(size: 10, weight: .semibold))
+                                Text(autoInstallLabel(for: app)).font(.system(size: 9)).foregroundStyle(.orange)
+                            }
+                            Spacer()
+                            updateControl(for: app, compact: false)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .overlay(alignment: .bottom) { Rectangle().fill(Color.primary.opacity(0.055)).frame(height: 1) }
+                    }
+                }
+            }
+            .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(GuardianPalette.ink.opacity(0.075), lineWidth: 1))
+
+            if !excluded.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Excluded from auto-update").font(.system(size: 11, weight: .bold))
+                    ForEach(excluded, id: \.self) { Text($0).font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary) }
+                }
+                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 9))
+            }
+        }
+        .task { engine.refreshHelperStatus() }
+    }
+
+    private var queuedApps: [DiscoveredApplication] {
+        (inventory?.applications ?? []).filter { latest.autoInstallDate(for: $0) != nil }
+            .sorted { (latest.autoInstallDate(for: $0) ?? .distantFuture) < (latest.autoInstallDate(for: $1) ?? .distantFuture) }
+    }
+
+    private func automationStat(_ card: AutomationCard, _ title: String, _ value: String, _ detail: String, _ tint: Color, _ symbol: String) -> some View {
+        Button { openCard = card } label: {
+            DashboardMetric(title: title, value: value, detail: detail, symbol: symbol, tint: tint).frame(height: 98)
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(tint.opacity(hoveredCard == card ? 0.55 : 0), lineWidth: 1.5))
+                .overlay(alignment: .bottomTrailing) {
+                    Image(systemName: "chevron.right.circle.fill").font(.system(size: 12)).foregroundStyle(tint.opacity(0.7)).padding(10)
+                }
+        }
+        .buttonStyle(.plain)
+        .onHover { hoveredCard = $0 ? card : (hoveredCard == card ? nil : hoveredCard) }
+        .guardianPointingCursor()
+        .popover(isPresented: Binding(get: { openCard == card }, set: { if !$0 && openCard == card { openCard = nil } }), arrowEdge: .bottom) {
+            automationPopover(card).padding(16).frame(width: 340)
+        }
+    }
+
+    @ViewBuilder
+    private func automationPopover(_ card: AutomationCard) -> some View {
+        switch card {
+        case .autoUpdate:
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Automatic updates").font(.system(size: 13, weight: .bold, design: .rounded))
+                Toggle("Install updates automatically", isOn: $autoUpdateEnabled)
+                    .disabled(AutoUpdatePolicy.isForced(AutoUpdatePolicy.enabledKey))
+                Stepper(value: $graceHours, in: 0...720, step: 12) {
+                    Text("Wait \(Int(graceHours)) h before installing").font(.system(size: 11))
+                }
+                .disabled(!autoUpdateEnabled || AutoUpdatePolicy.isForced(AutoUpdatePolicy.graceHoursKey))
+                Text(AutoUpdatePolicy.isForced(AutoUpdatePolicy.enabledKey) ? "These values are set by your organization." : "Updates you don't install yourself are applied once the wait ends. 0 installs on the next check.")
+                    .font(.system(size: 9)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        case .schedule:
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Check schedule").font(.system(size: 13, weight: .bold, design: .rounded))
+                Stepper(value: $intervalHours, in: 1...24, step: 1) {
+                    Text("Check every \(Int(intervalHours)) hours").font(.system(size: 11))
+                }
+                .disabled(AutoUpdatePolicy.isForced(AutoUpdatePolicy.intervalHoursKey))
+                Text("The new interval applies after the next check.").font(.system(size: 9)).foregroundStyle(.secondary)
+                Button { Task { await engine.runCycle() }; openCard = nil } label: { Label("Run check now", systemImage: "play.fill").frame(maxWidth: .infinity) }
+                    .buttonStyle(.borderedProminent).tint(GuardianPalette.pineHighlight).disabled(engine.isRunning)
+            }
+        case .lastCheck:
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Last check").font(.system(size: 13, weight: .bold, design: .rounded))
+                Text(engine.lastRun.map { "Finished \($0.formatted(date: .abbreviated, time: .shortened))." } ?? "No background check has finished yet.")
+                    .font(.system(size: 11))
+                Text("\(availableUpdates.count) update\(availableUpdates.count == 1 ? "" : "s") available across \(inventory?.applications.count ?? 0) apps.")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                Button { Task { await engine.runCycle() }; openCard = nil } label: { Label(engine.isRunning ? "Checking…" : "Check again", systemImage: "arrow.clockwise").frame(maxWidth: .infinity) }
+                    .buttonStyle(.borderedProminent).tint(GuardianPalette.pineHighlight).disabled(engine.isRunning)
+                Button { openCard = nil; selectedPage = .activity } label: { Label("View activity log", systemImage: "list.bullet.rectangle").frame(maxWidth: .infinity) }
+            }
+        case .queued:
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Queued updates").font(.system(size: 13, weight: .bold, design: .rounded))
+                if queuedApps.isEmpty {
+                    Text("Nothing is waiting. New updates appear here with a countdown.").font(.system(size: 10)).foregroundStyle(.secondary)
+                } else {
+                    ForEach(queuedApps) { app in
+                        HStack(spacing: 8) {
+                            NativeApplicationIcon(bundlePath: app.installPath, size: 24)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(app.name).font(.system(size: 10, weight: .semibold))
+                                Text(autoInstallLabel(for: app)).font(.system(size: 8)).foregroundStyle(.orange)
+                            }
+                            Spacer()
+                            updateControl(for: app, compact: true)
+                        }
+                    }
+                    Button { latest.installAll(queuedApps) { startScan() } } label: {
+                        Label("Update all now", systemImage: "arrow.down.circle.fill").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent).tint(GuardianPalette.pineHighlight)
+                }
+                Button { openCard = nil; selectedPage = .updates } label: { Label("Open Updates page", systemImage: "arrow.down.circle").frame(maxWidth: .infinity) }
+            }
         }
     }
 
     private var footer: some View {
         HStack(spacing: 6) {
             Image(systemName: "lock.fill").foregroundStyle(Color.green)
-            Text("Read-only local scan")
+            Text("Local scan · verified updates")
             Spacer()
             Text("App Guardian · Development build")
         }
@@ -689,19 +1011,31 @@ struct GuardianDashboardWindow: View {
                 Text(app.bundleID).font(.system(size: 7, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
             Text(app.shortVersion).font(.system(size: 8, design: .monospaced)).frame(width: 76, alignment: .leading).lineLimit(1)
-            Text(candidate?.candidate.targetVersion ?? "Not linked")
+            Text(latestVersionLabel(for: app, candidate: candidate))
                 .font(.system(size: 8, design: .monospaced)).foregroundStyle(.secondary).frame(width: 72, alignment: .leading).lineLimit(1)
-            Text(candidate.map { $0.eligibility.eligible ? "Ready" : "Blocked" } ?? "Not checked")
-                .font(.system(size: 7, weight: .medium))
-                .foregroundStyle(candidate.map { $0.eligibility.eligible ? GuardianPalette.pineHighlight : Color.secondary } ?? Color.secondary)
-                .padding(.horizontal, 6).padding(.vertical, 4)
-                .background((candidate?.eligibility.eligible == true ? GuardianPalette.leaf : Color.gray).opacity(0.12), in: Capsule())
-                .frame(width: 69, alignment: .leading).lineLimit(1)
+            updateStatusBadge(latest.status(for: app)).frame(width: 69, alignment: .leading)
+            HStack(spacing: 2) {
+            updateControl(for: app, compact: true)
             Menu {
                 Button {
                     selectedPage = .updates
                 } label: {
                     Label(candidate.map { "View update · \($0.candidate.targetVersion)" } ?? "View update status", systemImage: "arrow.down.circle")
+                }
+                Button {
+                    AutoUpdatePolicy.setExcluded(app.bundleID, !AutoUpdatePolicy.isExcluded(app.bundleID))
+                    latest.objectWillChange.send()
+                } label: {
+                    Label(AutoUpdatePolicy.isExcluded(app.bundleID) ? "Include in auto-update" : "Exclude from auto-update", systemImage: "pause.circle")
+                }
+                .disabled(AutoUpdatePolicy.isForced(AutoUpdatePolicy.excludedKey))
+                if let previous = latest.previousVersion(for: app) {
+                    Button { latest.rollback(app) { startScan() } } label: {
+                        Label("Restore previous version (\(previous))", systemImage: "arrow.uturn.backward.circle")
+                    }
+                }
+                if latest.info(for: app)?.storeURL != nil {
+                    Button { latest.openInAppStore(app) } label: { Label("Open in App Store", systemImage: "bag") }
                 }
                 Button {
                     selectedApplication = app
@@ -725,12 +1059,168 @@ struct GuardianDashboardWindow: View {
             }
             .menuStyle(.borderlessButton)
             .guardianPointingCursor()
-            .frame(width: 61, alignment: .leading)
+            .frame(width: 28, alignment: .leading)
             .help("Application actions")
             .accessibilityLabel("Actions for \(app.name)")
+            }
+            .frame(width: 96, alignment: .leading)
         }
         .padding(.horizontal, 12).frame(height: 37)
+        .background(hoveredAppID == app.id ? GuardianPalette.leaf.opacity(0.10) : Color.clear)
+        .contentShape(Rectangle())
+        .onHover { hoveredAppID = $0 ? app.id : (hoveredAppID == app.id ? nil : hoveredAppID) }
+        .onTapGesture { selectedApplication = app }
         .overlay(alignment: .bottom) { Rectangle().fill(Color.primary.opacity(0.055)).frame(height: 1) }
+    }
+
+    private func latestVersionLabel(for app: DiscoveredApplication, candidate: AssessedUpdateCandidate?) -> String {
+        switch latest.status(for: app) {
+        case .updateAvailable(let version, _), .upToDate(let version): version
+        case .checking: "Checking…"
+        case .unknown: candidate?.candidate.targetVersion ?? "—"
+        }
+    }
+
+    @ViewBuilder
+    private func updateStatusBadge(_ status: AppUpdateStatus) -> some View {
+        let (label, tint): (String, Color) = switch status {
+        case .updateAvailable: ("Update available", .orange)
+        case .upToDate: ("Up to date", .green)
+        case .checking: ("Checking…", .blue)
+        case .unknown: ("Unknown", .gray)
+        }
+        Text(label).font(.system(size: 7, weight: .semibold)).foregroundStyle(tint == .gray ? Color.secondary : tint)
+            .padding(.horizontal, 6).padding(.vertical, 4)
+            .background(tint.opacity(0.13), in: Capsule()).lineLimit(1).minimumScaleFactor(0.8)
+    }
+
+    /// Update button that turns into an installation progress indicator. Silent: nothing is launched.
+    @ViewBuilder
+    private func updateControl(for app: DiscoveredApplication, compact: Bool) -> some View {
+        if consolePolicy.isBlocked(app.bundleID) {
+            Label("Blocked by IT", systemImage: "hand.raised.fill")
+                .font(.system(size: compact ? 8 : 9, weight: .bold)).foregroundStyle(.red).lineLimit(1)
+                .help("Your organization's administrator has blocked this application.")
+        } else if consolePolicy.isUnapproved(app.bundleID), latest.installPhase(for: app) == nil {
+            Label("Not approved", systemImage: "questionmark.shield.fill")
+                .font(.system(size: compact ? 8 : 9, weight: .semibold)).foregroundStyle(.orange).lineLimit(1)
+                .help("Waiting for administrator approval; it won't update automatically.")
+        } else if let phase = latest.installPhase(for: app) {
+            switch phase {
+            case .downloading(let fraction):
+                installProgress(label: "Downloading \(Int(fraction * 100))%", value: fraction, compact: compact)
+            case .verifying:
+                installProgress(label: "Verifying…", value: nil, compact: compact)
+            case .installing:
+                installProgress(label: "Installing…", value: nil, compact: compact)
+            case .done(let version):
+                Label("Updated to \(version)", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: compact ? 8 : 9, weight: .semibold)).foregroundStyle(.green).lineLimit(1)
+            case .failed(let message):
+                Button { retryInstall(app) } label: {
+                    Label("Retry", systemImage: "exclamationmark.triangle.fill").font(.system(size: compact ? 8 : 9, weight: .semibold))
+                }
+                .buttonStyle(.bordered).controlSize(compact ? .mini : .small).tint(.red)
+                .guardianPointingCursor().help(message)
+            }
+        } else if case .updateAvailable = latest.status(for: app) {
+            if latest.canInstallSilently(app) {
+                Button("Update") { retryInstall(app) }
+                    .buttonStyle(.borderedProminent).controlSize(compact ? .mini : .small).tint(GuardianPalette.pineHighlight)
+                    .guardianPointingCursor().help("Download, verify and install \(app.name) in the background")
+            } else if let label = latest.externalUpdateLabel(app) {
+                Button { latest.openExternalUpdate(app) } label: {
+                    Label(label, systemImage: label == "App Store" ? "bag" : "safari").font(.system(size: compact ? 8 : 9, weight: .semibold))
+                }
+                .buttonStyle(.bordered).controlSize(compact ? .mini : .small).guardianPointingCursor()
+                .help(label == "App Store" ? "Open this app in the App Store to update it" : "Open the vendor's page to get the update")
+            }
+        }
+    }
+
+    private func autoInstallLabel(for app: DiscoveredApplication) -> String {
+        if AutoUpdatePolicy.isExcluded(app.bundleID) { return "Excluded from auto-update" }
+        guard let due = latest.autoInstallDate(for: app) else {
+            return AutoUpdatePolicy.enabled ? "Update manually" : "Auto-update is off"
+        }
+        if due <= Date() { return app.isRunning ? "Auto-install waiting for \(app.name) to quit" : "Auto-install is due" }
+        let remaining = due.timeIntervalSinceNow
+        let days = Int(remaining / 86400), hours = Int(remaining.truncatingRemainder(dividingBy: 86400) / 3600)
+        return "Auto-installs in " + (days > 0 ? "\(days)d \(hours)h" : hours > 0 ? "\(hours)h" : "under 1h")
+    }
+
+    private func retryInstall(_ app: DiscoveredApplication) {
+        latest.install(app) { startScan() }
+    }
+
+    private func installProgress(label: String, value: Double?, compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.system(size: compact ? 7 : 8, weight: .semibold)).foregroundStyle(.secondary).lineLimit(1)
+            if let value { ProgressView(value: value).progressViewStyle(.linear).tint(GuardianPalette.leaf) }
+            else { ProgressView().progressViewStyle(.linear).tint(GuardianPalette.leaf) }
+        }
+        .frame(width: compact ? 70 : 110)
+    }
+
+    private var availableUpdatesPanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    eyebrow("AVAILABLE NOW")
+                    Text(availableUpdates.isEmpty ? "No app updates found" : "\(availableUpdates.count) app update\(availableUpdates.count == 1 ? "" : "s") available")
+                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                    Text(latest.lastChecked.map { "Last checked \($0.formatted(date: .omitted, time: .shortened)) · rechecks every 6 hours" } ?? "Not checked yet")
+                        .font(.system(size: 8)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if availableUpdates.contains(where: latest.canInstallSilently) {
+                    Button {
+                        latest.installAll(availableUpdates) { startScan() }
+                    } label: {
+                        Label("Update all", systemImage: "arrow.down.circle.fill").font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent).tint(GuardianPalette.pineHighlight).guardianPointingCursor()
+                }
+                Button {
+                    if let apps = inventory?.applications { Task { await latest.check(apps) } }
+                } label: {
+                    Label(latest.isChecking ? "Checking…" : "Check again", systemImage: "arrow.clockwise").font(.system(size: 10, weight: .semibold))
+                }
+                .disabled(latest.isChecking || inventory == nil).guardianPointingCursor()
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            if availableUpdates.isEmpty {
+                emptyMessage(latest.isChecking ? "Checking for updates" : "You're up to date", detail: latest.isChecking ? "Asking the App Store and vendor update feeds." : "Apps with a public App Store or vendor feed are on their latest version.", symbol: latest.isChecking ? "arrow.triangle.2.circlepath" : "checkmark.seal.fill", height: 120)
+            } else {
+                ForEach(availableUpdates) { app in
+                    HStack(spacing: 10) {
+                        NativeApplicationIcon(bundlePath: app.installPath, size: 30)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.name).font(.system(size: 10, weight: .semibold))
+                            if case .updateAvailable(let version, let source) = latest.status(for: app) {
+                                Text("\(app.shortVersion) → \(version) · \(source.label)").font(.system(size: 9)).foregroundStyle(.secondary)
+                            }
+                            Text(autoInstallLabel(for: app)).font(.system(size: 8, weight: .medium)).foregroundStyle(.orange)
+                        }
+                        Spacer()
+                        if app.isRunning {
+                            Text("Running").font(.system(size: 8)).foregroundStyle(.secondary)
+                        }
+                        updateControl(for: app, compact: false)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .contentShape(Rectangle()).onTapGesture { selectedApplication = app }
+                    .overlay(alignment: .bottom) { Rectangle().fill(Color.primary.opacity(0.055)).frame(height: 1) }
+                }
+            }
+            ForEach(availableUpdates.filter { if case .failed = latest.installPhase(for: $0) { true } else { false } }) { app in
+                if case .failed(let message) = latest.installPhase(for: app) {
+                    Text("\(app.name): \(message)").font(.system(size: 9)).foregroundStyle(.red).padding(.horizontal, 14).padding(.vertical, 6)
+                }
+            }
+        }
+        .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(GuardianPalette.ink.opacity(0.075), lineWidth: 1))
     }
 
     private func detailLine(_ label: String, _ value: String) -> some View {
@@ -924,6 +1414,8 @@ struct GuardianDashboardWindow: View {
                 inventory = result
                 scanState = .complete
                 Task { await syncController.syncAndCheckForUpdates(inventory: result) }
+                engine.adopt(result)
+                Task { await latest.check(result.applications) }
             }
         }
     }
@@ -1016,6 +1508,7 @@ private struct DashboardMetric: View {
 
 private struct ApplicationDetailSheet: View {
     let application: DiscoveredApplication
+    @ObservedObject var latest: LatestVersionController
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -1032,6 +1525,23 @@ private struct ApplicationDetailSheet: View {
             }
             Divider()
             detail("Version", application.shortVersion)
+            switch latest.status(for: application) {
+            case .updateAvailable(let version, let source):
+                HStack {
+                    detail("Latest version", "\(version) · \(source.label)")
+                    Text(latest.canInstallSilently(application) ? "Update from the Updates page or app list." : "Update through the App Store.")
+                        .font(.system(size: 9)).foregroundStyle(.secondary)
+                }
+            case .upToDate(let version): detail("Latest version", "\(version) · up to date")
+            case .checking: detail("Latest version", "Checking…")
+            case .unknown: detail("Latest version", "Not published on a public feed")
+            }
+            HStack {
+                Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: application.installPath)]) }
+                    .guardianPointingCursor()
+                Button("Open app") { NSWorkspace.shared.open(URL(fileURLWithPath: application.installPath)) }
+                    .guardianPointingCursor()
+            }
             detail("Bundle version", application.bundleVersion)
             detail("Install source", application.installSource.label)
             detail("Team ID", application.teamID ?? "Not signed or unavailable")
@@ -1041,7 +1551,7 @@ private struct ApplicationDetailSheet: View {
                 .font(.system(size: 9)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
-        .padding(20).frame(width: 510, height: 390)
+        .padding(20).frame(width: 510, height: 500)
     }
 
     private func detail(_ title: String, _ value: String) -> some View {
@@ -1076,6 +1586,29 @@ private struct NativeApplicationIcon: View {
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
+    }
+}
+
+private enum AutomationCard: Hashable {
+    case autoUpdate, schedule, lastCheck, queued
+}
+
+private enum AppFilter: CaseIterable {
+    case all, updates, current, unapproved
+
+    var title: String {
+        switch self {
+        case .all: "All"
+        case .updates: "Updates"
+        case .current: "Up to date"
+        case .unapproved: "Not approved"
+        }
+    }
+}
+
+private extension DiscoveredApplication {
+    var isRunning: Bool {
+        NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == bundleID }
     }
 }
 

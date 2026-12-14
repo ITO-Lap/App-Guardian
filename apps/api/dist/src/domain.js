@@ -136,3 +136,44 @@ export function isUpgradeCandidate(installedVersion, latestVersion) {
         return false;
     }
 }
+const deviceEventMap = {
+    detected: { action: 'recommendation', outcome: 'succeeded' },
+    'auto-install': { action: 'install', outcome: 'succeeded' },
+    'manual-install': { action: 'install', outcome: 'succeeded' },
+    failed: { action: 'failure', outcome: 'failed' },
+    rollback: { action: 'rollback', outcome: 'succeeded' },
+    skipped: { action: 'deferral', outcome: 'skipped' },
+};
+export function isValidDeviceEvent(value) {
+    if (typeof value !== 'object' || value === null)
+        return false;
+    const e = value;
+    return typeof e.event === 'string' && Object.hasOwn(deviceEventMap, e.event)
+        && typeof e.bundleId === 'string' && bundleIdPattern.test(e.bundleId) && e.bundleId.length <= 255
+        && typeof e.appName === 'string' && e.appName.length > 0 && e.appName.length <= 255
+        && typeof e.detail === 'string' && e.detail.length <= 1000
+        && typeof e.occurredAt === 'string' && !Number.isNaN(Date.parse(e.occurredAt));
+}
+export function isValidDeviceEventBatch(payload) {
+    if (typeof payload !== 'object' || payload === null)
+        return false;
+    const events = payload.events;
+    return Array.isArray(events) && events.length > 0 && events.length <= 50 && events.every(isValidDeviceEvent);
+}
+export function auditForDeviceEvent(event) {
+    const mapped = deviceEventMap[event];
+    if (!mapped)
+        throw new Error('Unsupported device event');
+    return mapped;
+}
+export function isClassification(value) {
+    return value === 'approved' || value === 'pending_review' || value === 'blocked';
+}
+export function isValidPolicyChange(value) {
+    if (typeof value !== 'object' || value === null)
+        return false;
+    const v = value;
+    return (v.ring === 'pilot' || v.ring === 'broad' || v.ring === 'critical_security')
+        && typeof v.silentInstall === 'boolean'
+        && (v.deadlineAt === null || (typeof v.deadlineAt === 'string' && !Number.isNaN(Date.parse(v.deadlineAt))));
+}

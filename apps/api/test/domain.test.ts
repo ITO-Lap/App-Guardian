@@ -4,7 +4,10 @@ import {
   compareVersions,
   getInventoryStatus,
   isTrustedSource,
+  auditForDeviceEvent,
   isUpgradeCandidate,
+  isValidDeviceEventBatch,
+  isValidPolicyChange,
   isValidDeviceInventorySync,
   isValidInventoryApplication,
   maySilentlyInstall,
@@ -97,4 +100,21 @@ test('isValidDeviceInventorySync bounds the application list and requires a stab
   assert.equal(isValidDeviceInventorySync({ ...valid, scannedAt: 'not-a-date' }), false)
   assert.equal(isValidDeviceInventorySync({ ...valid, applications: [{ ...app, bundleId: '' }] }), false)
   assert.equal(isValidDeviceInventorySync({ ...valid, applications: Array.from({ length: 2001 }, () => app) }), false)
+})
+test('device event batches are validated and mapped to audit actions', () => {
+  const event = { event: 'auto-install', bundleId: 'com.example.app', appName: 'Example', detail: '1.0 → 1.1', occurredAt: '2026-12-03T12:00:00Z' }
+  assert.equal(isValidDeviceEventBatch({ events: [event] }), true)
+  assert.equal(isValidDeviceEventBatch({ events: [] }), false)
+  assert.equal(isValidDeviceEventBatch({ events: [{ ...event, event: 'drop-table' }] }), false)
+  assert.equal(isValidDeviceEventBatch({ events: [{ ...event, bundleId: 'bad id' }] }), false)
+  assert.equal(isValidDeviceEventBatch({ events: Array(51).fill(event) }), false)
+  assert.deepEqual(auditForDeviceEvent('failed'), { action: 'failure', outcome: 'failed' })
+  assert.throws(() => auditForDeviceEvent('nope'))
+})
+
+test('policy changes accept only known rings and typed fields', () => {
+  assert.equal(isValidPolicyChange({ ring: 'pilot', silentInstall: true, deadlineAt: null }), true)
+  assert.equal(isValidPolicyChange({ ring: 'wild', silentInstall: true, deadlineAt: null }), false)
+  assert.equal(isValidPolicyChange({ ring: 'broad', silentInstall: 'yes', deadlineAt: null }), false)
+  assert.equal(isValidPolicyChange({ ring: 'broad', silentInstall: false, deadlineAt: 'not a date' }), false)
 })

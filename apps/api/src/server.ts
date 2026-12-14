@@ -5,7 +5,9 @@ import rateLimit from 'express-rate-limit'
 import helmet from 'helmet'
 import { createRemoteJWKSet, jwtVerify } from 'jose'
 import { Pool } from 'pg'
-import { compareVersions, getInventoryStatus, isUpgradeCandidate, isValidDeviceInventorySync, toAgentSourceName, type TrustedSourceType } from './domain.js'
+import { Readable } from 'node:stream'
+import { EndpointCentralClient, isValidPatchIds, loadEndpointCentralConfig, selectUpdates, signDownload, verifyDownload, type AppMapping } from './endpointCentral.js'
+import { auditForDeviceEvent, compareVersions, isClassification, isValidDeviceEventBatch, isValidPolicyChange, getInventoryStatus, isUpgradeCandidate, isValidDeviceInventorySync, toAgentSourceName, type TrustedSourceType } from './domain.js'
 
 const requiredEnv = ['DATABASE_URL', 'ENTRA_TENANT_ID', 'ENTRA_API_AUDIENCE'] as const
 for (const name of requiredEnv) {
@@ -18,6 +20,12 @@ const issuer = `https://login.microsoftonline.com/${tenantId}/v2.0`
 const jwks = createRemoteJWKSet(new URL(`https://login.microsoftonline.com/${tenantId}/discovery/v2.0/keys`))
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_SSL === 'require' ? { rejectUnauthorized: true } : undefined, max: 15, idleTimeoutMillis: 30_000 })
 const app = express()
+const ecConfig = loadEndpointCentralConfig(process.env)
+const endpointCentral = ecConfig ? new EndpointCentralClient(ecConfig) : null
+const ecSigningKey = process.env.EC_DOWNLOAD_SIGNING_KEY ?? ''
+if (endpointCentral && ecSigningKey.length < 32) throw new Error('EC_DOWNLOAD_SIGNING_KEY (32+ chars) is required when Endpoint Central is configured')
+const ecDownloadTtlMs = Number(process.env.EC_DOWNLOAD_TTL_SECONDS ?? 86_400) * 1000
+const ecMaxPackageBytes = 3_000_000_000
 
 type Role = 'Admin' | 'Helpdesk' | 'Auditor' | 'EndUser' | 'Device'
 type Identity = { subject: string; entraTenantId: string; roles: Role[] }
@@ -373,6 +381,231 @@ app.get('/api/v1/devices/:deviceId/update-candidates', authenticate, requireRole
         artifactDigestSha256: row.artifact_digest_sha256 ?? undefined,
       }))
     res.json({ items })
+  } catch (error) { next(error) }
+})
+
+// Per-device policy the Mac agent applies: which of this device's apps are approved/blocked, plus
+// the ring and silent-install decision. Apps absent from the table are simply not listed.
+app.get('/api/v1/devices/:deviceId/policy', authenticate, requireRole('Device', 'Admin', 'Helpdesk', 'Auditor'), resolveTenant, async (req, res, next) => {
+  try {
+    const deviceCheck = await pool.query('SELECT id FROM devices WHERE id = $1 AND tenant_id = $2', [req.params.deviceId, req.tenantUuid])
+    if (!deviceCheck.rows[0]) return res.status(404).json({ error: 'device_not_found' })
+    const result = await pool.query<{ bundle_id: string; classification: string; ring: string | null; silent_install: boolean | null; deadline_at: Date | null }>(
+      `SELECT DISTINCT ON (a.id) a.bundle_id, a.classification::text AS classification, up.ring::text AS ring, up.silent_install, up.deadline_at
+       FROM app_inventory ai JOIN applications a ON a.id = ai.application_id LEFT JOIN update_policies up ON up.application_id = a.id
+       WHERE ai.device_id = $1 AND a.tenant_id = $2 ORDER BY a.id`,
+      [req.params.deviceId, req.tenantUuid],
+    )
+    res.json({ items: result.rows.map((row) => ({
+      bundleId: row.bundle_id,
+      classification: row.classification,
+      ring: row.ring ?? 'broad',
+      silentInstall: row.silent_install ?? false,
+      deadlineAt: row.deadline_at ? row.deadline_at.toISOString() : null,
+    })) })
+  } catch (error) { next(error) }
+})
+
+// Install / failure / rollback events from the agent become immutable audit records.
+app.post('/api/v1/devices/:deviceId/events', authenticate, requireRole('Device'), resolveTenant, async (req, res, next) => {
+  if (!isValidDeviceEventBatch(req.body)) return res.status(400).json({ error: 'invalid_payload' })
+  const batch = req.body
+  const client = await pool.connect()
+  try {
+    const deviceCheck = await client.query('SELECT id FROM devices WHERE id = $1 AND tenant_id = $2', [req.params.deviceId, req.tenantUuid])
+    if (!deviceCheck.rows[0]) return res.status(404).json({ error: 'device_not_found' })
+    await client.query('BEGIN')
+    for (const event of batch.events) {
+      const { action, outcome } = auditForDeviceEvent(event.event)
+      await client.query(
+        `INSERT INTO audit_events (tenant_id, actor_id, actor_role, action, subject_type, subject_id, device_id, outcome, details, created_at)
+         VALUES ($1, $2, 'Device', $3::audit_action, 'application', $4, $5, $6, $7, $8)`,
+        [req.tenantUuid, req.identity!.subject, action, event.bundleId, req.params.deviceId, outcome,
+          JSON.stringify({ event: event.event, appName: event.appName, detail: event.detail }), new Date(Math.min(Date.parse(event.occurredAt), Date.now()))],
+      )
+    }
+    await client.query('COMMIT')
+    res.status(201).json({ accepted: batch.events.length })
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined)
+    next(error)
+  } finally { client.release() }
+})
+
+// Administrator decisions: approve / block an application, and set its update policy.
+app.put('/api/v1/applications/:applicationId/decision', authenticate, requireRole('Admin'), resolveTenant, async (req, res, next) => {
+  const classification = (req.body as { classification?: unknown } | undefined)?.classification
+  if (!isClassification(classification)) return res.status(400).json({ error: 'invalid_classification' })
+  try {
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      const updated = await client.query<{ bundle_id: string }>(
+        `UPDATE applications SET classification = $3::app_classification, updated_at = now() WHERE id = $1 AND tenant_id = $2 RETURNING bundle_id`,
+        [req.params.applicationId, req.tenantUuid, classification])
+      if (!updated.rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'application_not_found' }) }
+      await client.query(
+        `INSERT INTO audit_events (tenant_id, actor_id, actor_role, action, subject_type, subject_id, outcome, details)
+         VALUES ($1, $2, $3, $4::audit_action, 'application', $5, 'succeeded', $6)`,
+        [req.tenantUuid, req.identity!.subject, req.identity!.roles.includes('Admin') ? 'Admin' : req.identity!.roles[0],
+          classification === 'approved' ? 'approval' : classification === 'blocked' ? 'block' : 'admin_change', updated.rows[0].bundle_id, JSON.stringify({ classification })])
+      await client.query('COMMIT')
+      res.json({ applicationId: req.params.applicationId, classification })
+    } catch (error) { await client.query('ROLLBACK').catch(() => undefined); throw error } finally { client.release() }
+  } catch (error) { next(error) }
+})
+
+app.put('/api/v1/policies/:applicationId', authenticate, requireRole('Admin'), resolveTenant, async (req, res, next) => {
+  if (!isValidPolicyChange(req.body)) return res.status(400).json({ error: 'invalid_payload' })
+  const change = req.body
+  try {
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      const owned = await client.query<{ bundle_id: string }>('SELECT bundle_id FROM applications WHERE id = $1 AND tenant_id = $2', [req.params.applicationId, req.tenantUuid])
+      if (!owned.rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'application_not_found' }) }
+      await client.query(
+        `INSERT INTO update_policies (application_id, ring, silent_install, deadline_at, updated_by)
+         VALUES ($1, $2::update_ring, $3, $4, $5)
+         ON CONFLICT (application_id) DO UPDATE SET ring = excluded.ring, silent_install = excluded.silent_install,
+           deadline_at = excluded.deadline_at, updated_by = excluded.updated_by, updated_at = now()`,
+        [req.params.applicationId, change.ring, change.silentInstall, change.deadlineAt, req.identity!.subject])
+      await client.query(
+        `INSERT INTO audit_events (tenant_id, actor_id, actor_role, action, subject_type, subject_id, outcome, details)
+         VALUES ($1, $2, 'Admin', 'admin_change', 'application', $3, 'succeeded', $4)`,
+        [req.tenantUuid, req.identity!.subject, owned.rows[0].bundle_id, JSON.stringify(change)])
+      await client.query('COMMIT')
+      res.json({ applicationId: req.params.applicationId, ...change })
+    } catch (error) { await client.query('ROLLBACK').catch(() => undefined); throw error } finally { client.release() }
+  } catch (error) { next(error) }
+})
+
+// Fleet audit trail (newest first) and unapproved-software report.
+app.get('/api/v1/audit-events', authenticate, requireRole('Admin', 'Auditor'), resolveTenant, async (req, res, next) => {
+  try {
+    const limit = Math.min(500, Math.max(1, Number.parseInt(String(req.query.limit ?? '100'), 10) || 100))
+    const result = await pool.query(
+      `SELECT e.id, e.created_at, e.actor_role, e.action::text AS action, e.subject_id AS bundle_id, e.outcome, e.details, d.hostname
+       FROM audit_events e LEFT JOIN devices d ON d.id = e.device_id WHERE e.tenant_id = $1 ORDER BY e.created_at DESC LIMIT $2`,
+      [req.tenantUuid, limit])
+    res.json({ items: result.rows })
+  } catch (error) { next(error) }
+})
+
+app.get('/api/v1/compliance/unapproved', authenticate, requireRole('Admin', 'Helpdesk', 'Auditor'), resolveTenant, async (req, res, next) => {
+  try {
+    const result = await pool.query(
+      `SELECT d.id AS device_id, a.id AS application_id, d.hostname, d.current_user_name, a.bundle_id, a.display_name, a.classification::text AS classification, ai.installed_version, ai.install_path
+       FROM app_inventory ai JOIN devices d ON d.id = ai.device_id JOIN applications a ON a.id = ai.application_id
+       WHERE d.tenant_id = $1 AND a.classification <> 'approved' ORDER BY (a.classification = 'blocked') DESC, d.hostname, a.display_name LIMIT 1000`,
+      [req.tenantUuid])
+    res.json({ items: result.rows.map((r) => ({ deviceId: r.device_id, applicationId: r.application_id, hostname: r.hostname, user: r.current_user_name, bundleId: r.bundle_id, name: r.display_name,
+      classification: r.classification, installedVersion: r.installed_version, installPath: r.install_path })) })
+  } catch (error) { next(error) }
+})
+
+async function deviceHostname(tenantUuid: string, deviceId: string) {
+  const result = await pool.query<{ hostname: string }>('SELECT hostname FROM devices WHERE id = $1 AND tenant_id = $2', [deviceId, tenantUuid])
+  return result.rows[0]?.hostname ?? null
+}
+
+app.get('/api/v1/devices/:deviceId/endpoint-central/patches', authenticate, requireRole('Admin', 'Helpdesk', 'Auditor'), resolveTenant, async (req, res, next) => {
+  if (!endpointCentral) return res.status(503).json({ error: 'endpoint_central_not_configured' })
+  try {
+    const hostname = await deviceHostname(req.tenantUuid!, String(req.params.deviceId))
+    if (!hostname) return res.status(404).json({ error: 'device_not_found' })
+    const resourceId = await endpointCentral.findResourceId(hostname)
+    if (!resourceId) return res.status(404).json({ error: 'device_not_in_endpoint_central' })
+    res.json({ items: await endpointCentral.listMissingPatches(resourceId) })
+  } catch (error) { next(error) }
+})
+
+// What Endpoint Central can install on this Mac through App Guardian: missing patches mapped to
+// approved apps the device has, each with a short-lived download link served by this API.
+app.get('/api/v1/devices/:deviceId/endpoint-central/updates', authenticate, requireRole('Device', 'Admin', 'Helpdesk'), resolveTenant, async (req, res, next) => {
+  if (!endpointCentral) return res.json({ items: [] })   // not configured: the agent falls back to its other sources
+  try {
+    const deviceId = String(req.params.deviceId)
+    const hostname = await deviceHostname(req.tenantUuid!, deviceId)
+    if (!hostname) return res.status(404).json({ error: 'device_not_found' })
+    const mappings = await pool.query<{ application_id: string; bundle_id: string; installed_version: string; match_name: string }>(
+      `SELECT a.id AS application_id, a.bundle_id, ai.installed_version, m.match_name
+       FROM endpoint_central_app_map m JOIN applications a ON a.id = m.application_id AND a.tenant_id = m.tenant_id
+       JOIN app_inventory ai ON ai.application_id = a.id
+       WHERE m.tenant_id = $1 AND ai.device_id = $2 AND a.classification = 'approved'`, [req.tenantUuid, deviceId])
+    if (mappings.rows.length === 0) return res.json({ items: [] })
+    const resourceId = await endpointCentral.findResourceId(hostname)
+    if (!resourceId) return res.json({ items: [] })
+    const appMappings: AppMapping[] = mappings.rows.map((r) => ({ applicationId: r.application_id, bundleId: r.bundle_id, installedVersion: r.installed_version, matchName: r.match_name }))
+    const expiresAt = Date.now() + ecDownloadTtlMs
+    const origin = process.env.PUBLIC_API_URL ?? `${req.protocol}://${req.get('host')}`
+    res.json({ items: selectUpdates(await endpointCentral.listMissingPatches(resourceId), appMappings).map((u) => ({
+      bundleId: u.bundleId, version: u.version, patchId: u.patchId,
+      downloadURL: `${origin}/api/v1/endpoint-central/packages/${encodeURIComponent(u.patchId)}/package.${u.ext}?device=${deviceId}&exp=${expiresAt}&sig=${signDownload(ecSigningKey, deviceId, u.patchId, u.ext, expiresAt)}`,
+    })) })
+  } catch (error) { next(error) }
+})
+
+// Authenticated by the signed link alone (the installer engine downloads without headers). The
+// Endpoint Central token stays here; the Mac still verifies developer team, signature and notarization.
+app.get('/api/v1/endpoint-central/packages/:patchId/package.:ext', async (req, res, next) => {
+  if (!endpointCentral) return res.status(404).json({ error: 'not_found' })
+  const { patchId, ext } = req.params
+  const deviceId = String(req.query.device ?? '')
+  if (!isValidPatchIds([patchId]) || !/^[0-9a-f-]{36}$/i.test(deviceId)
+    || !verifyDownload(ecSigningKey, deviceId, patchId, ext, Number(req.query.exp), String(req.query.sig ?? ''))) return res.status(403).json({ error: 'forbidden' })
+  try {
+    const device = await pool.query<{ tenant_id: string }>('SELECT tenant_id FROM devices WHERE id = $1', [deviceId])
+    if (!device.rows[0]) return res.status(403).json({ error: 'forbidden' })
+    const upstream = await endpointCentral.openPackage(patchId)
+    if (!upstream.ok || !upstream.body) return res.status(502).json({ error: 'endpoint_central_download_failed' })
+    if (upstream.length !== null && upstream.length > ecMaxPackageBytes) return res.status(502).json({ error: 'package_too_large' })
+    await pool.query(
+      `INSERT INTO audit_events (tenant_id, actor_id, actor_role, action, subject_type, subject_id, device_id, outcome, details)
+       VALUES ($1, $2, 'Device', 'download'::audit_action, 'endpoint_central_patch', $3, $2, 'succeeded', $4)`,
+      [device.rows[0].tenant_id, deviceId, patchId, JSON.stringify({ via: 'endpoint_central', ext })])
+    res.setHeader('Content-Type', 'application/octet-stream')
+    if (upstream.length !== null) res.setHeader('Content-Length', String(upstream.length))
+    let sent = 0
+    const stream = Readable.fromWeb(upstream.body as never)
+    stream.on('data', (chunk: Buffer) => { sent += chunk.length; if (sent > ecMaxPackageBytes) stream.destroy(new Error('too_large')) })
+    stream.on('error', () => res.destroy())
+    stream.pipe(res)
+  } catch (error) { next(error) }
+})
+
+// Admin: tie an Endpoint Central product name to an approved application.
+app.put('/api/v1/applications/:applicationId/endpoint-central-mapping', authenticate, requireRole('Admin'), resolveTenant, async (req, res, next) => {
+  const matchName = (req.body as { matchName?: unknown } | undefined)?.matchName
+  if (typeof matchName !== 'string' || matchName.trim().length < 2 || matchName.length > 200) return res.status(400).json({ error: 'invalid_match_name' })
+  try {
+    const app_ = await pool.query('SELECT 1 FROM applications WHERE id = $1 AND tenant_id = $2', [req.params.applicationId, req.tenantUuid])
+    if (!app_.rows[0]) return res.status(404).json({ error: 'application_not_found' })
+    await pool.query(
+      `INSERT INTO endpoint_central_app_map (tenant_id, application_id, match_name, created_by) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+      [req.tenantUuid, req.params.applicationId, matchName.trim(), req.identity!.subject])
+    res.status(204).end()
+  } catch (error) { next(error) }
+})
+
+// Triggers a deployment in Endpoint Central; its agent performs the install. Recorded in the audit log.
+app.post('/api/v1/devices/:deviceId/endpoint-central/deploy', authenticate, requireRole('Admin', 'Helpdesk'), resolveTenant, async (req, res, next) => {
+  if (!endpointCentral) return res.status(503).json({ error: 'endpoint_central_not_configured' })
+  const patchIds = (req.body as { patchIds?: unknown } | undefined)?.patchIds
+  if (!isValidPatchIds(patchIds)) return res.status(400).json({ error: 'invalid_patch_ids' })
+  try {
+    const hostname = await deviceHostname(req.tenantUuid!, String(req.params.deviceId))
+    if (!hostname) return res.status(404).json({ error: 'device_not_found' })
+    const resourceId = await endpointCentral.findResourceId(hostname)
+    if (!resourceId) return res.status(404).json({ error: 'device_not_in_endpoint_central' })
+    let outcome = 'succeeded'
+    try { await endpointCentral.deployPatches(resourceId, patchIds) } catch { outcome = 'failed' }
+    await pool.query(
+      `INSERT INTO audit_events (tenant_id, actor_id, actor_role, action, subject_type, subject_id, device_id, outcome, details)
+       VALUES ($1, $2, $3, 'install'::audit_action, 'endpoint_central_patch', $4, $5, $6, $7)`,
+      [req.tenantUuid, req.identity!.subject, req.identity!.roles.includes('Admin') ? 'Admin' : req.identity!.roles[0], patchIds.join(',').slice(0, 200), req.params.deviceId, outcome, JSON.stringify({ via: 'endpoint_central', patchIds })])
+    if (outcome === 'failed') return res.status(502).json({ error: 'endpoint_central_deploy_failed' })
+    res.status(202).json({ deviceId: req.params.deviceId, patchIds, status: 'requested' })
   } catch (error) { next(error) }
 })
 
